@@ -44,4 +44,4 @@ mgr-cli interpolate --run-spec pair.json --report result.json
 - [模型上传所有权与清理服务](docs/UPLOAD_OWNERSHIP.md)
 - [AI 接入与迁移指南](.agents/skills/meguviz-rife/SKILL.md)
 
-[GPL-3.0 许可证](LICENSE) · [上游实现与许可](src/backends/ncnn/legacy/NOTICE.md)
+[AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict)](LICENSE)（`LicenseRef-AGPLNC-3.0-Strict`） · [上游实现与许可](src/backends/ncnn/legacy/NOTICE.md)
