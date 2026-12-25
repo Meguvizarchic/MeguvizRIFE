@@ -116,7 +116,53 @@ assert json.loads(race.read_text())["version"]
 for index,(stdout,stderr) in enumerate(results):
     (out/f"race-{index}.stdout").write_bytes(stdout);(out/f"race-{index}.stderr").write_bytes(stderr)
 records.append({"name":"concurrent_exclusive_create","argv":argv,"exit_codes":[p.returncode for p in processes]})
-(out/"commands.json").write_text(json.dumps(records,indent=2)+"\n")
+
+# Empty flag values must fail closed with exit 2 (not silently ignored).
+run("empty_report_flag", ["--version-json", "--report", ""], 2)
+run("empty_then_real_report", ["--version-json", "--report", "", "--report", out / "never-empty-report.json"], 2)
+assert not (out / "never-empty-report.json").exists()
+run("empty_run_spec_flag", ["interpolate", "--run-spec", ""], 2)
+
+# PPM P6 parser hardening: overlong numeric dimensions must fail with exit 4 (not uncaught stoul exit 12),
+# valid Netpbm inline/CR comments and CR delimiter before pixel byte 0x0a must parse cleanly.
+def ppm_case(name, data, expected):
+    p = out / (name + ".ppm")
+    p.write_bytes(data)
+    spec = save_spec("ppm-" + name, dict(base, left=str(p), right=str(p), output=str(out / (name + ".out.ppm"))))
+    proc = run("ppm_" + name, ["interpolate", "--run-spec", spec], expected)
+    assert not (out / (name + ".out.ppm")).exists()
+    return json.loads(proc.stderr)
+
+err = ppm_case("overflow_dim", b"P6\n99999999999999999999 1\n255\n\x00\x00\x00", 4)
+assert err["cause"] == "ppm_dimensions", err
+err = ppm_case("maxval_65535", b"P6\n1 1\n65535\n\x00\x01\x02\x03\x04\x05", 4)
+assert err["cause"] == "ppm_rgb8_required", err
+err = ppm_case("truncated_payload", b"P6\n1 1\n255\n\x01\x02", 4)
+assert err["cause"] == "ppm_payload_size", err
+# Valid Netpbm headers must pass PPM parsing and only fail later at fake-model verification (exit 9).
+for name, payload in (
+    ("inline_comment", b"P6\n1 1#size\n255\n\x01\x02\x03"),
+    ("comment_after_maxval", b"P6\n1 1\n255#max\n\x01\x02\x03"),
+    ("cr_comment", b"P6\r#comment\r1 1\r255\n\x01\x02\x03"),
+    ("cr_delim_0a_pixel", b"P6\n1 1\n255\r\x0a\x0b\x0c"),
+    ("crlf_delim", b"P6\r\n1 1\r\n255\r\n\x01\x02\x03"),
+    ("vt_ff_ws", b"P6\n1\x0b1\x0c255\t\x01\x02\x03"),
+):
+    err = ppm_case(name, payload, 9)
+    assert err["cause"].startswith("model:"), (name, err)
+
+# Unreadable 0-byte file must fail with exit 9 (file_read), not silently return empty string (exit 4 json_empty).
+if os.name != "nt" and os.geteuid() != 0:
+    empty_unreadable = out / "unreadable-empty.json"
+    empty_unreadable.write_bytes(b"")
+    os.chmod(empty_unreadable, 0)
+    try:
+        proc = run("unreadable_empty_spec", ["interpolate", "--run-spec", empty_unreadable], 9)
+        assert json.loads(proc.stderr)["cause"] == "file_read"
+    finally:
+        os.chmod(empty_unreadable, 0o600)
+
+(out / "commands.json").write_text(json.dumps(records, indent=2) + "\n")
 summary={"result":"PASS","scope":"Windows/host CLI file protection only; no model or device execution",
          "checks":len(records),"symlink":symlink_scope,"junction":junction_scope,
          "binary_sha256":hashlib.sha256(binary.read_bytes()).hexdigest()}

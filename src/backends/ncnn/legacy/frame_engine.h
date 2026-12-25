@@ -28,7 +28,8 @@ enum class Code : int {
     InvalidOutput = 11,
     ArtifactMismatch = 12,
     IncompatibleDomain = 13,
-    DeviceLost = 14
+    DeviceLost = 14,
+    Backpressure = 15
 };
 
 struct Status {

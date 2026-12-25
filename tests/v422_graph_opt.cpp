@@ -8,6 +8,7 @@
 
 #include <meguviz/rife.h>
 #include <meguviz/backend_ncnn_sdk.hpp>
+#include "backends/ncnn/legacy/frame_engine.h"
 #include "backends/ncnn/legacy/graph_opt.h"
 #include "backends/ncnn/legacy/upstream/rife_warp.h"
 #include "private/catalog.hpp"
@@ -199,6 +200,66 @@ int testSyntheticBetaFolding() {
     CHECK(nonAdj.stats.fusedAddLeakyBlocks == 1, "non-adjacent single-consumer Add+LeakyReLU must fuse");
     CHECK(nonAdj.param.find("rife.AddLeaky act0 2 1 in0 skip r0 0=0.2") != std::string::npos,
           "fused non-adjacent AddLeaky must preserve output blob and slope");
+
+    // Broadcasting BinaryOp(Add) + ReLU (MemoryData, Split(MemoryData), in2, or 1-ch Crop with multi-ch Conv)
+    // must NOT fuse into rife.AddLeaky (which requires identical operand shapes/packing).
+    const std::string broadcastMemParam =
+        "7767517\n"
+        "5 6\n"
+        "Input in0 0 1 in0\n"
+        "MemoryData bias 0 1 b0 0=1 1=1 2=4\n"
+        "Convolution conv 1 1 in0 c0 0=4 1=1 2=1 3=1 4=0 5=0 6=8\n"
+        "BinaryOp add_b 2 1 c0 b0 a0 0=0\n"
+        "ReLU act_b 1 1 a0 out0 0=0.2\n";
+    auto bcastMem = legacy::optimizeGraph(broadcastMemParam, nullptr, 0, addLeakyOnly);
+    CHECK(bcastMem.stats.fusedAddLeakyBlocks == 0, "MemoryData broadcast Add+LeakyReLU must not fuse");
+
+    const std::string broadcastSplitMemParam =
+        "7767517\n"
+        "6 8\n"
+        "Input in0 0 1 in0\n"
+        "MemoryData bias 0 1 b0 0=1 1=1 2=4\n"
+        "Split sp_b 1 2 b0 b0_a b0_b\n"
+        "Convolution conv 1 1 in0 c0 0=4 1=1 2=1 3=1 4=0 5=0 6=8\n"
+        "BinaryOp add_b 2 1 c0 b0_a a0 0=0\n"
+        "ReLU act_b 1 1 a0 out0 0=0.2\n";
+    auto bcastSplitMem = legacy::optimizeGraph(broadcastSplitMemParam, nullptr, 0, addLeakyOnly);
+    CHECK(bcastSplitMem.stats.fusedAddLeakyBlocks == 0, "Split(MemoryData) broadcast Add+LeakyReLU must not fuse");
+
+    const std::string broadcastIn2Param =
+        "7767517\n"
+        "5 6\n"
+        "Input in0 0 1 in0\n"
+        "Input in2 0 1 in2\n"
+        "Convolution conv 1 1 in0 c0 0=4 1=1 2=1 3=1 4=0 5=0 6=8\n"
+        "BinaryOp add_t 2 1 c0 in2 a0 0=0\n"
+        "ReLU act_t 1 1 a0 out0 0=0.2\n";
+    auto bcastIn2 = legacy::optimizeGraph(broadcastIn2Param, nullptr, 0, addLeakyOnly);
+    CHECK(bcastIn2.stats.fusedAddLeakyBlocks == 0, "in2 broadcast Add+LeakyReLU must not fuse");
+
+    const std::string broadcastCropParam =
+        "7767517\n"
+        "6 7\n"
+        "Input in0 0 1 in0\n"
+        "Split sp0 1 2 in0 in0_a in0_b\n"
+        "Crop c1 1 1 in0_a s1 -23309=1,0 -23310=1,1 -23311=1,0\n"
+        "Convolution conv 1 1 in0_b c0 0=4 1=1 2=1 3=1 4=0 5=0 6=8\n"
+        "BinaryOp add_c 2 1 c0 s1 a0 0=0\n"
+        "ReLU act_c 1 1 a0 out0 0=0.2\n";
+    auto bcastCrop = legacy::optimizeGraph(broadcastCropParam, nullptr, 0, addLeakyOnly);
+    CHECK(bcastCrop.stats.fusedAddLeakyBlocks == 0, "1-ch Crop + multi-ch Conv Add+LeakyReLU must not fuse");
+
+    const std::string matchingCropParam =
+        "7767517\n"
+        "6 7\n"
+        "Input in0 0 1 in0\n"
+        "Input in1 0 1 in1\n"
+        "Crop c0 1 1 in0 s0 -23309=1,0 -23310=1,1 -23311=1,0\n"
+        "Crop c1 1 1 in1 s1 -23309=1,0 -23310=1,1 -23311=1,0\n"
+        "BinaryOp add_s 2 1 s0 s1 a0 0=0\n"
+        "ReLU act_s 1 1 a0 out0 0=0.2\n";
+    auto matchCrop = legacy::optimizeGraph(matchingCropParam, nullptr, 0, addLeakyOnly);
+    CHECK(matchCrop.stats.fusedAddLeakyBlocks == 1, "matching 1-ch + 1-ch Add+LeakyReLU should still fuse");
     return 0;
 }
 
@@ -671,12 +732,206 @@ int runRealModelTests(const std::filesystem::path& v422Dir,
         mgr_model_release(m46);
     }
 
+    // 3. Edge-case hardening checks on real model: stride overflow bounds, 1x1 & 7x9 shapes,
+    //    multi-session shared-plan concurrency, and output_pool_capacity=1 shape eviction.
+    {
+        MgrPlanDesc dp{};
+        dp.header = MGC_HEADER_INIT(MgrPlanDesc);
+        dp.input_format = MGC_FORMAT_RGB8;
+        dp.flow_scale = 1;
+        dp.precision_profile = MGR_PRECISION_FP32_REFERENCE;
+        dp.execution_flags = MGR_EXECUTION_DYNAMIC_SHAPE;
+        dp.max_pixels = 64u * 64u;
+        dp.num_threads = 1;
+        dp.output_pool_capacity = 1;
+        MgrPlan* dynPlan = nullptr;
+        CHECK(mgr_plan_create(m422, &dp, &dynPlan) == MGC_SUCCESS && dynPlan, "dynamic plan create failed");
+        MgcSessionDesc sd{};
+        sd.header = MGC_HEADER_INIT(MgcSessionDesc);
+        sd.max_in_flight = 1;
+        MgrSession* s1 = nullptr;
+        MgrSession* s2 = nullptr;
+        CHECK(mgr_session_create(dynPlan, &sd, &s1) == MGC_SUCCESS && s1, "s1 create failed");
+        CHECK(mgr_session_create(dynPlan, &sd, &s2) == MGC_SUCCESS && s2, "s2 create failed");
+
+        auto makeLease = [&](uint32_t w, uint32_t h, uint64_t stride, uint64_t cap, uint64_t cid, uint8_t seed) -> MgcLease* {
+            MgcResourceDesc rdesc{};
+            rdesc.header = MGC_HEADER_INIT(MgcResourceDesc);
+            rdesc.width = w; rdesc.height = h; rdesc.format = MGC_FORMAT_RGB8;
+            rdesc.row_stride_bytes = stride; rdesc.capacity_bytes = cap;
+            MgcResource* res = nullptr;
+            if (mgc_resource_create(domain, &rdesc, &res) != MGC_SUCCESS) return nullptr;
+            MgcLeaseDesc ld{};
+            ld.header = MGC_HEADER_INIT(MgcLeaseDesc);
+            ld.byte_length = cap; ld.access = MGC_ACCESS_WRITE; ld.content_id = cid;
+            MgcLease* wr = nullptr;
+            if (mgc_lease_create(res, &ld, &wr) != MGC_SUCCESS) { mgc_resource_release(res); return nullptr; }
+            void* ptr = nullptr; uint64_t sz = 0;
+            if (mgc_lease_map(wr, &ptr, &sz) == MGC_SUCCESS) {
+                std::memset(ptr, seed, size_t(sz));
+                mgc_lease_unmap(wr);
+            }
+            mgc_lease_release(wr);
+            ld.access = MGC_ACCESS_READ;
+            MgcLease* rdL = nullptr;
+            mgc_lease_create(res, &ld, &rdL);
+            mgc_resource_release(res);
+            return rdL;
+        };
+
+        // Reject 1x1 leases with overflow/huge row_stride_bytes synchronously in mgr_submit.
+        for (uint64_t badStride : {UINT64_MAX - 2u, uint64_t(INT32_MAX) + 1u, uint64_t(1ULL << 32)}) {
+            MgcLease* bad = makeLease(1, 1, badStride, 3, 100 + (badStride & 7), 0x42);
+            CHECK(bad != nullptr, "bad stride lease create failed");
+            MgrRequest req{};
+            req.header = MGC_HEADER_INIT(MgrRequest);
+            req.request_id = 500;
+            req.alpha = 0.5;
+            req.left = bad; req.right = bad;
+            req.output.header = MGC_HEADER_INIT(MgrOutputSpec);
+            req.output.width = 1; req.output.height = 1;
+            req.output.format = MGC_FORMAT_RGB8; req.output.row_stride_bytes = 3;
+            SyncCompletion comp;
+            MgcTicket* t = nullptr;
+            CHECK(mgr_submit(s1, &req, onDone, &comp, nullptr, nullptr, &t) == MGC_INVALID_ARGUMENT && !t && comp.calls == 0,
+                  "1x1 huge row_stride_bytes must be rejected synchronously");
+            mgc_lease_release(bad);
+        }
+
+        // Valid 1x1 padded stride + 7x9 odd shape eviction on output_pool_capacity=1.
+        auto runShape = [&](MgrSession* sess, uint32_t w, uint32_t h, uint64_t stride, uint64_t cap, uint64_t id) -> bool {
+            MgcLease* l0 = makeLease(w, h, stride, cap, id * 2 + 1, 0x20);
+            MgcLease* l1 = makeLease(w, h, stride, cap, id * 2 + 2, 0x80);
+            if (!l0 || !l1) { mgc_lease_release(l0); mgc_lease_release(l1); return false; }
+            MgrRequest req{};
+            req.header = MGC_HEADER_INIT(MgrRequest);
+            req.request_id = id;
+            req.alpha = 0.5;
+            req.left = l0; req.right = l1;
+            mgc_lease_retain(l0); mgc_lease_retain(l1);
+            req.output.header = MGC_HEADER_INIT(MgrOutputSpec);
+            req.output.width = w; req.output.height = h;
+            req.output.format = MGC_FORMAT_RGB8; req.output.row_stride_bytes = uint64_t(w) * 3u;
+            SyncCompletion comp;
+            MgcTicket* t = nullptr;
+            auto st = mgr_submit(sess, &req, onDone, &comp, nullptr, nullptr, &t);
+            if (st != MGC_ACCEPTED) { mgc_lease_release(l0); mgc_lease_release(l1); mgc_lease_release(l0); mgc_lease_release(l1); return false; }
+            mgr_drain(sess, UINT64_MAX);
+            mgc_ticket_release(t);
+            const bool ok = comp.calls == 1 && comp.status == MGC_SUCCESS && comp.result != nullptr;
+            mgr_result_release(comp.result);
+            mgc_lease_release(l0); mgc_lease_release(l1);
+            return ok;
+        };
+        CHECK(runShape(s1, 1, 1, 64, 64, 601), "1x1 padded stride inference failed");
+        CHECK(runShape(s1, 7, 9, 24, 24 * 9, 602), "7x9 shape-eviction inference failed");
+        CHECK(runShape(s2, 1, 1, 3, 3, 603), "1x1 tight second-session eviction failed");
+
+        // Concurrent multi-session inference on one shared MgrPlan (output_pool_capacity=2).
+        mgr_session_close(s1); mgr_session_close(s2); mgr_plan_release(dynPlan);
+        dp.output_pool_capacity = 2;
+        CHECK(mgr_plan_create(m422, &dp, &dynPlan) == MGC_SUCCESS && dynPlan, "shared plan create failed");
+        CHECK(mgr_session_create(dynPlan, &sd, &s1) == MGC_SUCCESS && s1, "shared s1 create failed");
+        CHECK(mgr_session_create(dynPlan, &sd, &s2) == MGC_SUCCESS && s2, "shared s2 create failed");
+        MgcLease* c0 = makeLease(32, 32, 96, 32 * 96, 701, 0x10);
+        MgcLease* c1 = makeLease(32, 32, 96, 32 * 96, 702, 0x90);
+        MgcLease* c2 = makeLease(32, 32, 96, 32 * 96, 703, 0x10);
+        MgcLease* c3 = makeLease(32, 32, 96, 32 * 96, 704, 0x90);
+        CHECK(c0 && c1 && c2 && c3, "shared inputs failed");
+        SyncCompletion comp1, comp2;
+        MgcTicket *t1 = nullptr, *t2 = nullptr;
+        auto submitOne = [&](MgrSession* sess, MgcLease* aL, MgcLease* bL, uint64_t rid, SyncCompletion& comp, MgcTicket** t) -> bool {
+            MgrRequest req{};
+            req.header = MGC_HEADER_INIT(MgrRequest);
+            req.request_id = rid; req.alpha = 0.5;
+            req.left = aL; req.right = bL;
+            mgc_lease_retain(aL); mgc_lease_retain(bL);
+            req.output.header = MGC_HEADER_INIT(MgrOutputSpec);
+            req.output.width = 32; req.output.height = 32;
+            req.output.format = MGC_FORMAT_RGB8; req.output.row_stride_bytes = 96;
+            auto st = mgr_submit(sess, &req, onDone, &comp, nullptr, nullptr, t);
+            if (st != MGC_ACCEPTED) { mgc_lease_release(aL); mgc_lease_release(bL); return false; }
+            return true;
+        };
+        CHECK(submitOne(s1, c0, c1, 710, comp1, &t1) && submitOne(s2, c2, c3, 711, comp2, &t2), "concurrent shared-plan submit failed");
+        CHECK(mgr_drain(s1, UINT64_MAX) == MGC_SUCCESS && mgr_drain(s2, UINT64_MAX) == MGC_SUCCESS, "concurrent drain failed");
+        CHECK(comp1.calls == 1 && comp1.status == MGC_SUCCESS && comp1.result != nullptr, "concurrent s1 failed");
+        CHECK(comp2.calls == 1 && comp2.status == MGC_SUCCESS && comp2.result != nullptr, "concurrent s2 failed");
+        mgr_result_release(comp1.result); mgr_result_release(comp2.result);
+        mgc_ticket_release(t1); mgc_ticket_release(t2);
+        mgc_lease_release(c0); mgc_lease_release(c1);
+        mgc_lease_release(c2); mgc_lease_release(c3);
+        CHECK(mgr_session_close(s1) == MGC_SUCCESS && mgr_session_close(s2) == MGC_SUCCESS, "shared sessions close failed");
+        mgr_plan_release(dynPlan);
+
+        // Direct Engine::processRgb8 rejects 1x1 stride > INT32_MAX cleanly.
+        legacy::Options engOpts;
+        engOpts.backend = legacy::Backend::Cpu;
+        engOpts.modelId = "rife-v4.22-lite";
+        engOpts.flowBlob = "572";
+        engOpts.maskBlob = "585";
+        engOpts.padding = 32;
+        auto eng = legacy::Engine::create(engOpts);
+        CHECK(eng && eng->load({reinterpret_cast<const std::uint8_t*>(v422Param.data()), v422Param.size(),
+                                reinterpret_cast<const std::uint8_t*>(v422Weights.data()), v422Weights.size()}).ok(),
+              "direct Engine load failed");
+        std::uint8_t px[4]{1, 2, 3, 4}, outPx[4]{};
+        const std::size_t hugeStride = std::size_t(std::numeric_limits<int>::max()) + 1u;
+        CHECK(eng->processRgb8({px, 1, 1, hugeStride, 3}, {px, 1, 1, 3, 3}, 0.5, {outPx, 1, 1, 3, 3}).code == legacy::Code::InvalidArgument,
+              "direct Engine must reject 1x1 stride > INT32_MAX");
+    }
+
     mgc_lease_release(left);
     mgc_lease_release(right);
     mgr_model_release(m422);
     mgc_domain_release(domain);
     CHECK(mgc_runtime_close(runtime) == MGC_SUCCESS, "runtime close failed");
     mgc_runtime_release(runtime);
+    return 0;
+}
+
+int testHardeningUnitContracts() {
+    // P2-2: Engine::create must reject padding < 2 (flowW == 1 GLSL clamp UB guard).
+    legacy::Options opts;
+    opts.backend = legacy::Backend::Cpu;
+    opts.padding = 1;
+    legacy::Status st{};
+    CHECK(!legacy::Engine::create(opts, &st) && st.code == legacy::Code::InvalidArgument,
+          "Engine::create must reject padding < 2");
+    opts.padding = 2;
+    CHECK(legacy::Engine::create(opts, &st) != nullptr && st.ok(),
+          "Engine::create must accept padding == 2");
+
+    // P2-1: Code::Backpressure string name check.
+    CHECK(std::strcmp(legacy::Status{legacy::Code::Backpressure}.name(), "backpressure") == 0,
+          "Code::Backpressure name mismatch");
+
+    // P2-4: Streaming Sha256 must match one-shot sha256 across all block boundary lengths and chunk splits.
+    for (std::size_t len : {std::size_t(0), std::size_t(1), std::size_t(55), std::size_t(56),
+                            std::size_t(63), std::size_t(64), std::size_t(65), std::size_t(127),
+                            std::size_t(128), std::size_t(129), std::size_t(1000)}) {
+        std::string payload(len, '\0');
+        for (std::size_t i = 0; i < len; ++i) payload[i] = static_cast<char>((i * 31 + 7) & 0xff);
+        const std::string expected = sha256(payload);
+        for (std::size_t step : {std::size_t(1), std::size_t(7), std::size_t(64), std::size_t(137)}) {
+            Sha256 streaming;
+            for (std::size_t pos = 0; pos < len; pos += step)
+                streaming.update(payload.data() + pos, std::min(step, len - pos));
+            CHECK(streaming.finish() == expected, "streaming Sha256 mismatch");
+        }
+    }
+
+    // P1-5: within() must reject embedded NUL and root-prefixed paths.
+    bool threwNul = false;
+    try {
+        std::string nulRel = "a";
+        nulRel.push_back('\0');
+        nulRel += "b";
+        (void)within(std::filesystem::temp_directory_path(), nulRel);
+    } catch (const Error&) {
+        threwNul = true;
+    }
+    CHECK(threwNul, "within() must reject embedded NUL");
     return 0;
 }
 
@@ -687,6 +942,7 @@ int main(int argc, char** argv) {
         if (testSyntheticBetaFolding() != 0) return 1;
         if (testSyntheticIdentityAndDeconvTrim() != 0) return 1;
         if (testPublicAbiContracts() != 0) return 1;
+        if (testHardeningUnitContracts() != 0) return 1;
         if (argc >= 3) {
             const std::filesystem::path v422Dir = argv[1];
             const std::filesystem::path v422Manifest = argv[2];

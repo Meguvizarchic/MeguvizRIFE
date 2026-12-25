@@ -67,31 +67,51 @@ std::string hex_digest(const MgcHash& hash) {
     static constexpr char digits[]="0123456789abcdef";std::string out;
     for(auto byte:hash.bytes){out+=digits[byte>>4];out+=digits[byte&15];}return out;
 }
-struct Image { uint32_t w=0,h=0; std::string pixels; };
+struct Image { uint32_t w=0,h=0; std::string pixels; std::string file_sha256; };
 Image ppm(const fs::path& path) {
     const auto bytes = read(path,128*1024*1024); size_t at=0;
+    auto is_ws = [](char c) { return c==' '||c=='\t'||c=='\r'||c=='\n'||c=='\v'||c=='\f'; };
     auto token = [&]() {
         for (;;) {
-            while (at<bytes.size() && (bytes[at]==' '||bytes[at]=='\t'||bytes[at]=='\r'||bytes[at]=='\n')) at++;
-            if (at<bytes.size() && bytes[at]=='#') { while(at<bytes.size()&&bytes[at]!='\n') at++; }
+            while (at<bytes.size() && is_ws(bytes[at])) at++;
+            if (at<bytes.size() && bytes[at]=='#') { while(at<bytes.size()&&bytes[at]!='\n'&&bytes[at]!='\r') at++; }
             else break;
         }
         const auto begin=at;
-        while(at<bytes.size() && bytes[at]!=' '&&bytes[at]!='\t'&&bytes[at]!='\r'&&bytes[at]!='\n') at++;
+        while(at<bytes.size() && !is_ws(bytes[at]) && bytes[at]!='#') at++;
         require(at>begin&&at-begin<32,4,"ppm_token"); return bytes.substr(begin,at-begin);
     };
+    auto parse_dim = [](const std::string& text) -> uint32_t {
+        require(!text.empty(),4,"ppm_dimensions");
+        uint64_t val=0;
+        for(char c:text) {
+            require(c>='0'&&c<='9',4,"ppm_dimensions");
+            val=val*10+uint64_t(c-'0');
+            require(val<=4096,4,"ppm_dimensions");
+        }
+        require(val>0,4,"ppm_dimensions");
+        return uint32_t(val);
+    };
     require(token()=="P6",4,"ppm_requires_p6");
-    const auto sw=token(), sh=token();
-    require(!sw.empty()&&!sh.empty()&&std::all_of(sw.begin(),sw.end(),[](char c){return c>='0'&&c<='9';})&&
-        std::all_of(sh.begin(),sh.end(),[](char c){return c>='0'&&c<='9';}),4,"ppm_dimensions");
-    const auto w=std::stoul(sw),h=std::stoul(sh);
-    require(w>0&&h>0&&w<=4096&&h<=4096&&uint64_t(w)*h<=4096u*2160u,4,"ppm_dimensions");
-    require(token()=="255"&&at<bytes.size(),4,"ppm_rgb8_required");
-    if(bytes[at]=='\r'&&at+1<bytes.size()&&bytes[at+1]=='\n') at+=2; else at++;
-    require(bytes.size()-at==uint64_t(w)*h*3,4,"ppm_payload_size");
-    return {uint32_t(w),uint32_t(h),bytes.substr(at)};
+    const uint32_t w=parse_dim(token()), h=parse_dim(token());
+    require(uint64_t(w)*h<=4096u*2160u,4,"ppm_dimensions");
+    require(token()=="255",4,"ppm_rgb8_required");
+    while (at<bytes.size() && bytes[at]=='#') {
+        while (at<bytes.size() && bytes[at]!='\n' && bytes[at]!='\r') at++;
+    }
+    require(at<bytes.size() && is_ws(bytes[at]),4,"ppm_rgb8_required");
+    const uint64_t expected=uint64_t(w)*h*3;
+    const char delim=bytes[at++];
+    if(delim=='\r'&&at<bytes.size()&&bytes[at]=='\n'&&bytes.size()-at==expected+1) at++;
+    require(bytes.size()-at==expected,4,"ppm_payload_size");
+    return {w,h,bytes.substr(at),sha256(bytes)};
 }
 std::string encode(const Image& image) { return "P6\n"+std::to_string(image.w)+" "+std::to_string(image.h)+"\n255\n"+image.pixels; }
+struct UnmapGuard {
+    MgcLease* lease=nullptr;
+    ~UnmapGuard(){if(lease)mgc_lease_unmap(lease);}
+    void release(const char* phase){MgcLease* l=lease;lease=nullptr;if(l)check(mgc_lease_unmap(l),phase);}
+};
 struct Runtime {
     MgcRuntime* runtime=nullptr; MgcDomain* domain=nullptr; MgrModel* model=nullptr; MgrPlan* plan=nullptr;
     MgrSession* session=nullptr; MgcLease *left=nullptr,*right=nullptr; MgcTicket* ticket=nullptr; MgrResult* result=nullptr;
@@ -186,12 +206,12 @@ J interpolate(const J& spec,bool catalogOnly=false,bool benchmark=false) {
     std::vector<MgrShaderBinding> bindings;
     if(spec.has("shaderpack_directory")) {
         require(!cpu,3,"shaderpack_requires_vulkan_plan");
-        const auto directory=spec.text("shaderpack_directory");
+        const auto directory=output_path(spec.at("shaderpack_directory").str()).u8string();
         MgcShaderpackDesc pack{};pack.header=MGC_HEADER_INIT(MgcShaderpackDesc);
         pack.root_path_utf8=directory.data();pack.root_path_length=uint32_t(directory.size());pack.profile=MGC_SHADER_PROFILE_NCNN_COMPAT;
         pack.manifest_hash=digest(spec.text("shaderpack_manifest_sha256"));
         check(mgc_shaderpack_open(r.domain,&pack,&r.shaderpack),"shaderpack_open");
-        const auto config=load(fs::u8path(spec.text("shader_bindings_file")));
+        const auto config=load(output_path(spec.at("shader_bindings_file").str()));
         keys(config,{"schema_version","private_sdk_fingerprint","bindings"});
         require(config.number("schema_version")==1&&config.text("private_sdk_fingerprint")==meguviz::private_sdk_fingerprint(),4,"shader_binding_sdk");
         require(config.at("bindings").arr().size()<=9,4,"shader_binding_count");
@@ -214,8 +234,11 @@ J interpolate(const J& spec,bool catalogOnly=false,bool benchmark=false) {
         const char* text=nullptr;uint64_t size=0;check(mgr_plan_shader_catalog(r.plan,&text,&size),"shader_catalog");
         auto catalog=Parser(std::string(text,size_t(size))).parse();
         require(!catalog.at("variants").arr().empty(),3,"no_owner_shader_requests_for_plan");
-        const auto destination=fs::u8path(spec.text("shader_request_output_directory"));
-        require(!destination.empty()&&(!fs::exists(destination)||(fs::is_directory(destination)&&fs::is_empty(destination))),9,"shader_request_generation_exists");
+        const auto destination=output_path(spec.at("shader_request_output_directory").str());
+        std::error_code destEc;
+        const auto destStatus=fs::symlink_status(destination,destEc);
+        require(!destEc||destEc==std::errc::no_such_file_or_directory,9,"shader_request_generation_exists");
+        require(!fs::is_symlink(destStatus)&&(!fs::exists(destStatus)||(fs::is_directory(destStatus)&&fs::is_empty(destination,destEc)&&!destEc)),9,"shader_request_generation_exists");
         fs::create_directories(destination);
         J::A exportedEntries;
         for(auto entry:catalog.at("variants").arr()) {
@@ -236,8 +259,9 @@ J interpolate(const J& spec,bool catalogOnly=false,bool benchmark=false) {
     if(benchmark) {
         const auto rawPath=fs::u8path(spec.text("raw_events"));
         ExclusiveFile stream(rawPath);
+        Sha256 rawHasher;
         auto timestamp=[]()->int64_t{return int64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());};
-        auto emit=[&](const J& event){stream.append(dump(event)+"\n");};
+        auto emit=[&](const J& event){const std::string line=dump(event)+"\n";stream.append(line);rawHasher.update(line.data(),line.size());};
         uint64_t sequence=0;int64_t warmCount=0,measureCount=0;
         for(const auto& phase:{std::pair<const char*,int>{"warmup",30},{"measure",120}}) {
             const auto started=std::chrono::steady_clock::now();const auto until=started+std::chrono::seconds(phase.second);
@@ -278,19 +302,21 @@ J interpolate(const J& spec,bool catalogOnly=false,bool benchmark=false) {
             require(r.result!=nullptr,9,"benchmark_no_successful_jobs");
             MgrResultInfo last{};last.header=MGC_HEADER_INIT(MgrResultInfo);check(mgr_result_describe(r.result,&last),"benchmark_last_result");
             void* pixels=nullptr;uint64_t size=0;check(mgc_lease_map(last.output,&pixels,&size),"benchmark_output_map");
-            const auto outputHash=sha256(std::string(static_cast<const char*>(pixels),size_t(size)));
-            check(mgc_lease_unmap(last.output),"benchmark_output_unmap");
+            UnmapGuard unmap{last.output};
+            const auto outputHash=sha256(pixels,size_t(size));
+            unmap.release("benchmark_output_unmap");
             emit(J::O{{"kind","run_end"},{"phase",phase.first},{"timestamp_ns",timestamp()},
                 {"time_domain","CPU_MONOTONIC"},{"last_output_sha256",outputHash}});
             mgr_result_release(r.result);r.result=nullptr;
         }
         require(warmCount>0&&measureCount>0,9,"benchmark_no_inferred_jobs");
         stream.close();
+        const auto rawEventsSha256=rawHasher.finish();
         return J::O{{"result","OBSERVED"},{"scope","SINGLE_PERSISTENT_SESSION_NOT_PAIRED_PERFORMANCE_QUALIFICATION"},
             {"model_id",entry->model_id},
             {"measurement_boundary","CPU_MONOTONIC submit through drain, includes wrapper and queue; output hash outside interval"},
             {"warmup_seconds",30},{"run_seconds",120},{"warmup_successful_inferred_jobs",warmCount},{"successful_inferred_jobs",measureCount},
-            {"raw_events",rawPath.u8string()},{"raw_events_sha256",sha256(read(rawPath,256*1024*1024))},
+            {"raw_events",rawPath.u8string()},{"raw_events_sha256",rawEventsSha256},
             {"input_left_sha256",sha256(a.pixels)},{"input_right_sha256",sha256(b.pixels)},
             {"model_graph_sha256",sha256(graph)},{"model_weights_sha256",sha256(weights)},
             {"effective_options_hash",hex_digest(planInfo.effective_options_hash)},{"runtime_graph_sha256",hex_digest(planInfo.runtime_graph_hash)},
@@ -318,7 +344,9 @@ J interpolate(const J& spec,bool catalogOnly=false,bool benchmark=false) {
     mgc_domain_release(r.domain);r.domain=nullptr;
     require(mgc_runtime_close(r.runtime)==MGC_BUSY,9,"output_must_pin_domain_after_session_close");
     void* pixels=nullptr;uint64_t size=0;check(mgc_lease_map(info.output,&pixels,&size),"output_map");
-    Image output{a.w,a.h,std::string(static_cast<const char*>(pixels),size_t(size))};check(mgc_lease_unmap(info.output),"output_unmap");
+    UnmapGuard unmap{info.output};
+    Image output{a.w,a.h,std::string(static_cast<const char*>(pixels),size_t(size)),{}};
+    unmap.release("output_unmap");
     const auto encoded=encode(output);write(fs::u8path(spec.at("output").str()),encoded);
     return J::O{{"result","PASS"},{"scope",reference?"CPU_FP32_REFERENCE_REAL_MODEL_ONLY":cpuFp16?"CPU_FP16_LEGACY_EXECUTION_ONLY_UNQUALIFIED":"VULKAN_EXECUTION_ONLY_UNQUALIFIED"},
         {"model_id",entry->model_id},{"algorithm_accepted",true},
@@ -392,9 +420,7 @@ J compare(const J& spec) {
     const auto left=ppm(fs::u8path(spec.at("baseline_output").str()));
     const auto right=ppm(fs::u8path(spec.at("candidate_output").str()));
     require(left.w==right.w&&left.h==right.h&&left.w==uint64_t(a.number("width"))&&left.h==uint64_t(a.number("height")),4,"compare_output_shape");
-    const auto leftBytes=read(fs::u8path(spec.at("baseline_output").str()),128*1024*1024);
-    const auto rightBytes=read(fs::u8path(spec.at("candidate_output").str()),128*1024*1024);
-    require(sha256(leftBytes)==a.text("output_sha256")&&sha256(rightBytes)==b.text("output_sha256")&&
+    require(left.file_sha256==a.text("output_sha256")&&right.file_sha256==b.text("output_sha256")&&
             sha256(left.pixels)==a.text("pixel_sha256")&&sha256(right.pixels)==b.text("pixel_sha256"),4,"compare_output_hash_mismatch");
     uint64_t different=0,sum=0,squared=0;uint32_t maximum=0;
     for(size_t i=0;i<left.pixels.size();++i) {
@@ -418,7 +444,7 @@ J compare(const J& spec) {
         {"runtime_graph_equal",a.text("runtime_graph_sha256")==b.text("runtime_graph_sha256")},
         {"baseline_report_sha256",sha256(read(fs::u8path(spec.at("baseline_report").str()),16*1024*1024))},
         {"candidate_report_sha256",sha256(read(fs::u8path(spec.at("candidate_report").str()),16*1024*1024))},
-        {"baseline_output_sha256",sha256(leftBytes)},{"candidate_output_sha256",sha256(rightBytes)}};
+        {"baseline_output_sha256",left.file_sha256},{"candidate_output_sha256",right.file_sha256}};
 }
 }
 int main(int argc,char** argv) {
@@ -426,9 +452,10 @@ int main(int argc,char** argv) {
     try {
         require(argc>=2,2,"usage: mgr-cli inspect-model [--manifest FILE] | interpolate|compare|benchmark --run-spec FILE --report FILE");
         const std::string command=argv[1];std::string runSpec,manifestPath;
+        bool hasRunSpec=false,hasReport=false;
         for(int i=2;i<argc;i+=2){require(i+1<argc,2,"missing_argument");std::string key=argv[i];
-            if(key=="--run-spec") {require(runSpec.empty(),2,"duplicate_run_spec");runSpec=argv[i+1];}
-            else if(key=="--report") {require(report.empty(),2,"duplicate_report");report=argv[i+1];}
+            if(key=="--run-spec") {require(!hasRunSpec&&argv[i+1][0],2,"duplicate_or_empty_run_spec");hasRunSpec=true;runSpec=argv[i+1];}
+            else if(key=="--report") {require(!hasReport&&argv[i+1][0],2,"duplicate_or_empty_report");hasReport=true;report=argv[i+1];}
             else if(key=="--manifest") {require(manifestPath.empty()&&argv[i+1][0],2,"duplicate_or_empty_manifest");manifestPath=argv[i+1];}
             else throw Error(2,"unknown_argument");}
         require(manifestPath.empty()||command=="inspect-model",2,"manifest_only_for_inspect_model");

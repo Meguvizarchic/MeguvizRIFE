@@ -95,10 +95,10 @@ afpvec3 warpPixel(int x,int y,afpvec2 flow,bool right) {
     vec2 samplexy=vec2(x,y)+vec2(flow);
     if(any(isnan(samplexy))||any(isinf(samplexy))||any(greaterThan(abs(samplexy),vec2(1073741824.f))))
         return afpvec3(uintBitsToFloat(0x7fc00000u));
-    ivec2 a=ivec2(floor(samplexy));
-    ivec2 b=clamp(a+1,ivec2(0),ivec2(p.w-1,p.h-1));
-    a=clamp(a,ivec2(0),ivec2(p.w-1,p.h-1));
-    afpvec2 f=afpvec2(samplexy-vec2(a));
+    vec2 bounded=clamp(samplexy,vec2(0.f),vec2(float(p.w-1),float(p.h-1)));
+    ivec2 a=ivec2(floor(bounded));
+    ivec2 b=min(a+1,ivec2(p.w-1,p.h-1));
+    afpvec2 f=afpvec2(bounded-vec2(a));
     afpvec3 v0=afpvec3(right?rightPixel(a.x,a.y):leftPixel(a.x,a.y));
     afpvec3 v1=afpvec3(right?rightPixel(b.x,a.y):leftPixel(b.x,a.y));
     afpvec3 v2=afpvec3(right?rightPixel(a.x,b.y):leftPixel(a.x,b.y));
@@ -119,24 +119,25 @@ vec3 mergedPixel(int x,int y) {
     // ncnn Interp, align_corner=false, with replicated border.
     vec2 g=(vec2(x,y)+0.5f)/float(p.scale)-0.5f;
     ivec2 a=ivec2(floor(g)); afpvec2 f=afpvec2(g-vec2(a));
-    bvec2 under=lessThan(a,ivec2(0)), over=greaterThan(a,ivec2(p.flowW-2,p.flowH-2));
-    a=clamp(a,ivec2(0),ivec2(p.flowW-2,p.flowH-2));
+    ivec2 maxA=max(ivec2(0),ivec2(p.flowW-2,p.flowH-2));
+    bvec2 under=lessThan(a,ivec2(0)), over=greaterThan(a,maxA);
+    a=clamp(a,ivec2(0),maxA);
     f=mix(f,afpvec2(0.f),under); f=mix(f,afpvec2(1.f),over);
     if (a != cachedA) {
         cachedA = a;
+        ivec2 b=min(a+1,ivec2(p.flowW-1,p.flowH-1));
         cachedF00 = flowPixel(a.x,a.y);
-        cachedF10 = flowPixel(a.x+1,a.y);
-        cachedF01 = flowPixel(a.x,a.y+1);
-        cachedF11 = flowPixel(a.x+1,a.y+1);
+        cachedF10 = flowPixel(b.x,a.y);
+        cachedF01 = flowPixel(a.x,b.y);
+        cachedF11 = flowPixel(b.x,b.y);
         // Flow coherence: spread of the four neighbouring low-resolution vectors, in full-resolution pixels.
         vec4 fm=(vec4(cachedF00)+vec4(cachedF10)+vec4(cachedF01)+vec4(cachedF11))*0.25f;
         vec4 fs=max(max(abs(vec4(cachedF00)-fm),abs(vec4(cachedF10)-fm)),max(abs(vec4(cachedF01)-fm),abs(vec4(cachedF11)-fm)));
         cachedFlowSpread=max(max(fs.x,fs.y),max(fs.z,fs.w))*float(p.scale);
-        int i=a.y*p.flowW+a.x;
-        cachedM00=buffer_ld1(mask_data,i);
-        cachedM10=buffer_ld1(mask_data,i+1);
-        cachedM01=buffer_ld1(mask_data,i+p.flowW);
-        cachedM11=buffer_ld1(mask_data,i+p.flowW+1);
+        cachedM00=buffer_ld1(mask_data,a.y*p.flowW+a.x);
+        cachedM10=buffer_ld1(mask_data,a.y*p.flowW+b.x);
+        cachedM01=buffer_ld1(mask_data,b.y*p.flowW+a.x);
+        cachedM11=buffer_ld1(mask_data,b.y*p.flowW+b.x);
     }
     flowSpread=cachedFlowSpread;
     afpvec4 q0=cachedF00*(afp(1.f)-f.x)+cachedF10*f.x;
@@ -154,6 +155,7 @@ vec3 mergedPixel(int x,int y) {
     afpvec3 aa=afpvec3(sfpvec3(l*mask));
     afpvec3 bb=afpvec3(sfpvec3(r*inv));
     vec3 merged=vec3(sfpvec3(aa+bb));
+    if (any(isnan(merged))||any(isinf(merged))) return merged;
     if (p.guard != 0) {
         // Motion confidence: where both warps land on clearly different colours the flow has failed
         // (scene cut, flash, motion beyond the flow range). Fade towards the unwarped time-weighted

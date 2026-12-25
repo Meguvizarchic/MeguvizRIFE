@@ -853,6 +853,36 @@ GraphOptResult optimizeGraph(const std::string& rawParam,
     // Pass 5: FUSE_ADD_LEAKY (topological single-consumer BinaryOp(Add) + ReLU(slope > 0)).
     if (config.fuseAddLeaky) {
         const auto maps = buildMaps(nodes);
+        auto resolveSource = [&](std::string blob) -> const Node* {
+            for (int hops = 0; hops < 64; ++hops) {
+                const auto it = maps.producer.find(blob);
+                if (it == maps.producer.end()) return nullptr;
+                const auto& prod = nodes[it->second];
+                if (prod.type == "Split" && prod.inputs.size() == 1) {
+                    blob = prod.inputs[0];
+                    continue;
+                }
+                return &prod;
+            }
+            return nullptr;
+        };
+        auto isBroadcastOperand = [&](const std::string& blob, const std::string& otherBlob) -> bool {
+            const Node* src = resolveSource(blob);
+            if (!src) return false;
+            if (src->type == "MemoryData") return true;
+            if (src->type == "Input" && src->outputs.size() == 1 && src->outputs[0] == "in2") return true;
+            int cs = 0, ce = 0;
+            if (parseChannelCrop(*src, cs, ce) && (ce - cs) == 1) {
+                const Node* other = resolveSource(otherBlob);
+                if (other) {
+                    int os = 0, oe = 0;
+                    if (parseChannelCrop(*other, os, oe) && (oe - os) == 1) return false;
+                    if (other->type == "Input" && other->outputs.size() == 1 && other->outputs[0] == "in2") return false;
+                    return true;
+                }
+            }
+            return false;
+        };
         for (std::size_t i = 0; i < nodes.size(); ++i) {
             auto& a = nodes[i];
             if (a.dropped || a.type != "BinaryOp" || a.inputs.size() != 2 || a.outputs.size() != 1) continue;
@@ -860,6 +890,8 @@ GraphOptResult optimizeGraph(const std::string& rawParam,
             const auto consIt = maps.consumers.find(a.outputs[0]);
             if (consIt == maps.consumers.end() || consIt->second != 1) continue;
             if (!(a.params.empty() || (a.params.size() == 1 && a.params[0].first == 0 && a.params[0].second == "0"))) continue;
+            // rife.AddLeaky requires identical operand shapes/packing (no broadcasting).
+            if (isBroadcastOperand(a.inputs[0], a.inputs[1]) || isBroadcastOperand(a.inputs[1], a.inputs[0])) continue;
             // Find the unique downstream consumer node. Because ReLU is unary and
             // consumes only a.outputs[0] (already ready at index i), placing the
             // fused node at index i preserves topological order for all downstream consumers.
