@@ -36,14 +36,23 @@ target_link_libraries(my_app PRIVATE MeguvizRIFE::core)
 
 ---
 
-## 2. RIFE v4.6 模型清单与文件约束
+## 2. 支持的模型清单与文件约束
 
-RIFE SDK 与示例均不捆绑模型权重。调用方须自行提供符合 `models/catalog/rife46.manifest.json` 规范的模型文件：
+RIFE SDK 与示例均不捆绑模型权重。调用方须自行提供与目录清单一致的 `flownet.param` 与 `flownet.bin`：
+
+### 2.1 `rife-v4.6`（`models/catalog/rife46.manifest.json`）
 
 - `model_id`：`rife-v4.6`
 - 图结构 `flownet.param`：`16532` 字节，SHA256 `724569596bcd1e7b9fa50455c604777ebed99746d2ef40aa86e31b5725f1053c`
 - 权重 `flownet.bin`：`10614320` 字节，SHA256 `f334ed2260149ce0188a6dcf049844e8b0cdd912e01cbcfb63553157d2508958`
 - 几何与编码约束：自顶向下 `RGB8 / 255`，输入节点 `["in0", "in1", "in2"]`，输出节点 `"out0"`，32 倍数填充，内部流图节点 `"327"` 与遮罩节点 `"332"`。
+
+### 2.2 `rife-v4.22-lite`（`models/catalog/rife422lite.manifest.json`）
+
+- `model_id`：`rife-v4.22-lite`
+- 图结构 `flownet.param`：`28965` 字节，SHA256 `091119e19a5891a5477de8f90b3c9e979baece5ee57c27d4e4138a6cc2552cc3`
+- 权重 `flownet.bin`：`9759728` 字节，SHA256 `792da5d62937199886bf8bb781ab8e0eddf663854d57e4a43cd7b32e4e81b29b`
+- 几何与编码约束：自顶向下 `RGB8 / 255`，输入节点 `["in0", "in1", "in2"]`，输出节点 `"out0"`，32 倍数填充，内部流图节点 `"572"` 与遮罩节点 `"585"`；使用裁剪 `ncnn` 层构建时需选用 `models/catalog/rife422lite.ncnn-layers.json`（含 `memorydata`）。
 
 ---
 
@@ -113,6 +122,7 @@ void      mgr_result_release(MgrResult *result);
 | `MGR_PRECISION_LEGACY_FP16` | `2` | `NCNN_VULKAN` | `1, 2, 4, 6, 8` | `RGB8`, `RGBA8` | CPU 桥、`GPU_BUFFER`、`RGBA8_AHB` |
 | `MGR_PRECISION_VULKAN_FP32_LEGACY` | `3` | `NCNN_VULKAN` | `1, 2, 4, 6, 8` | `RGB8`, `RGBA8` | CPU 桥、`GPU_BUFFER`、`RGBA8_AHB` |
 | `MGR_PRECISION_CPU_FP16_LEGACY` | `4` | `NCNN_CPU` | `1` | `RGB8` | CPU 托管存储 |
+| `MGR_PRECISION_VULKAN_FP16_STORAGE_FP32_MATH` | `5` | `NCNN_VULKAN` | `1, 2, 4, 6, 8` | `RGB8`, `RGBA8` | CPU 桥、`GPU_BUFFER`、`RGBA8_AHB`（FP16 存储 + FP32 算术混合精度） |
 
 ### 执行、优化与保护位标志
 
@@ -122,10 +132,12 @@ void      mgr_result_release(MgrResult *result);
   - `MGR_EXECUTION_SEPARATE_WARP` (`4`)：分拆 Warp 阶段；不可与 `MGR_OPT_DIRECT_REDUCED_INPUT` 同时启用。
   - `MGR_EXECUTION_RAW_GPU_INPUT` (`8`)：直接原始 GPU 输入试验标志；不可与 `GPU_IO_DISABLED` 混用。
   - `MGR_EXECUTION_GPU_IO_DISABLED` (`16`)：禁用 GPU IO 链，仅支持 CPU `RGB8` 与旧同步 Vulkan 兼容录制路径。
-- **优化标志（`MgrPlanDesc.optimization_flags`，`flow_scale == 1` 时不允许开启）**：
-  - `MGR_OPT_PRUNE_UNUSED_TAIL` (`1`)：裁剪 327/332 祖先之外的冗余尾部层。
-  - `MGR_OPT_DIRECT_REDUCED_INPUT` (`2`)：直接降采样输入（保留全分辨率历史）。
-  - `MGR_OPT_FUSE_ADD_LEAKY` (`4`)：融合单消费者等形状残差 Add 与 LeakyReLU。
+- **优化标志（`MgrPlanDesc.optimization_flags`）**：
+  - `MGR_OPT_PRUNE_UNUSED_TAIL` (`1`)：裁剪流图/遮罩祖先之外的冗余尾部层（仅 Vulkan `flow_scale > 1`）。
+  - `MGR_OPT_DIRECT_REDUCED_INPUT` (`2`)：直接降采样输入（保留全分辨率历史；仅 Vulkan `flow_scale > 1`）。
+  - `MGR_OPT_FUSE_ADD_LEAKY` (`4`)：融合单消费者等形状残差 Add 与 LeakyReLU（支持非相邻节点融合；仅 Vulkan `flow_scale > 1`）。
+  - `MGR_OPT_FOLD_CONV_BETA` (`8`)：在 FP32 中将 `1x1xC` `MemoryData` `beta` 乘数折叠进前置无激活 `Convolution` 权重与偏置（Vulkan 与 CPU 路径均可用，对无 `MemoryData` 的图自动为 no-op）。
+  - `MGR_OPT_PRUNE_IDENTITY_OPS` (`16`)：消除 1× 恒等 `Interp`、全 3 通道输入 `Crop`、冗余 timestep 广播与平凡 `Split`（Vulkan 与 CPU 路径均可用，完整保留 `light_mode` 不变量）。
 - **Guard 保护标志（`MgrPlanDesc.guard_flags`）**：
   - `MGR_GUARD_STATIC_DETAIL` (`1`)：细节静止区域保护；`MGR_GUARD_MOTION` (`2`)：运动置信度与分块保护。CPU 档位不允许开启任何 Guard。
 - **结果帧类型（`MgrResultInfo.frame_kind`）**：
@@ -157,8 +169,8 @@ mgr-cli --version-json
 ```
 
 - **不可覆盖保护**：`--report`、生成输出路径、`raw_events` 以及 `shader_request_output_directory` 若已存在会直接拒绝覆盖。
-- **`interpolate` Run-Spec 核心字段**：`schema_version` (`1`)、`model_directory`、`left`（P6 PPM）、`right`（P6 PPM）、`alpha`（字符串如 `"0.5"`）、`output`、`precision_profile`（`CPU_FP32_REFERENCE` / `CPU_FP16_LEGACY` / `VULKAN_LEGACY_FP16` / `VULKAN_LEGACY_FP32`）；可选 `flow_scale`、`guard_flags`、`execution_flags`、`optimization_flags`、`num_threads` 及 `shaderpack_directory` / `shaderpack_manifest_sha256` / `shader_bindings_file`。
-- **离线制包配合**：使用 `mgr-cli export-shader-requests` 导出真实设备采集的 `catalog.json` 后，交由 `python tools/prepare_shaderpack.py --catalog <catalog.json> --tool <MeguvizShaderTools-cli> --out <pack-dir>` 生成部分兼容着色器包与绑定文件。
+- **`interpolate` Run-Spec 核心字段**：`schema_version` (`1`)、`model_directory`、`left`（P6 PPM）、`right`（P6 PPM）、`alpha`（字符串如 `"0.5"`）、`output`、`precision_profile`（`CPU_FP32_REFERENCE` / `CPU_FP16_LEGACY` / `VULKAN_LEGACY_FP16` / `VULKAN_LEGACY_FP32` / `VULKAN_FP16_STORAGE_FP32_MATH`）；可选 `model_id` / `manifest`（缺省按 `flownet.param` SHA-256 自动匹配）、`flow_scale`、`guard_flags`、`execution_flags`、`optimization_flags`、`num_threads` 及 `shaderpack_directory` / `shaderpack_manifest_sha256` / `shader_bindings_file`。
+- **离线制包配合**：使用 `mgr-cli export-shader-requests` 导出真实设备采集的 `catalog.json` 后，交由 `python3 tools/prepare_shaderpack.py --catalog <catalog.json> --tool <MeguvizShaderTools-cli> --out <pack-dir>` 生成部分兼容着色器包与绑定文件。
 
 ---
 
