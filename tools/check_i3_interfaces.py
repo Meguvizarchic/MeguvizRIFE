@@ -37,8 +37,35 @@ def run(name, argv, expected=0):
         raise SystemExit(1)
 
 
-manifest = (project / "models/catalog/rife46.manifest.json").read_text()
-(out / "model_catalog.h").write_text('#pragma once\ninline constexpr const char* mgm_model_catalog=R"mgm(' + manifest + ')mgm";\n')
+manifest_v46 = (project / "models/catalog/rife46.manifest.json").read_text(encoding="utf-8")
+manifest_v422 = (project / "models/catalog/rife422lite.manifest.json").read_text(encoding="utf-8")
+m46 = json.loads(manifest_v46)
+m422 = json.loads(manifest_v422)
+(out / "model_catalog.h").write_text(
+    '#pragma once\n'
+    '#include <cstddef>\n'
+    '#include <cstdint>\n'
+    'inline constexpr const char* mgm_model_catalog = R"mgm(' + manifest_v46 + ')mgm";\n'
+    'inline constexpr const char* mgm_model_catalog_rife422lite = R"mgm(' + manifest_v422 + ')mgm";\n'
+    'inline constexpr bool mgm_rife422lite_compiled = true;\n'
+    'struct MgmCatalogEntry {\n'
+    '    const char* model_id;\n'
+    '    const char* manifest_json;\n'
+    '    uint64_t graph_size;\n'
+    '    const char* graph_sha256;\n'
+    '    uint64_t weights_size;\n'
+    '    const char* weights_sha256;\n'
+    '    bool supported;\n'
+    '};\n'
+    'inline constexpr MgmCatalogEntry mgm_model_catalogs[] = {\n'
+    f'    {{"{m46["model_id"]}", mgm_model_catalog, {m46["graph"]["size_bytes"]}ULL, "{m46["graph"]["sha256"]}", '
+    f'{m46["weights"]["size_bytes"]}ULL, "{m46["weights"]["sha256"]}", true}},\n'
+    f'    {{"{m422["model_id"]}", mgm_model_catalog_rife422lite, {m422["graph"]["size_bytes"]}ULL, "{m422["graph"]["sha256"]}", '
+    f'{m422["weights"]["size_bytes"]}ULL, "{m422["weights"]["sha256"]}", mgm_rife422lite_compiled}},\n'
+    '};\n'
+    'inline constexpr size_t mgm_model_catalog_count = sizeof(mgm_model_catalogs) / sizeof(mgm_model_catalogs[0]);\n',
+    encoding="utf-8",
+)
 compiler = ndk / "toolchains/llvm/prebuilt/windows-x86_64/bin/clang++.exe"
 for name, source in [("media-frame-jni", "distribution/android/frame_jni.cpp"),
                      ("media-cadence-core", "src/core/cadence.cpp"),

@@ -23,8 +23,10 @@ binary = args.binary.resolve(strict=True)
 out = args.out.resolve() / ("run-" + str(time.time_ns()))
 out.mkdir(parents=True, exist_ok=False)
 catalog = json.loads((root / "models/catalog/rife46.manifest.json").read_text(encoding="utf-8"))
+catalog_v422 = json.loads((root / "models/catalog/rife422lite.manifest.json").read_text(encoding="utf-8"))
 inputs = {
     "formatted.json": json.dumps(catalog, indent=2).encode(),
+    "formatted_v422.json": json.dumps(catalog_v422, indent=2).encode(),
     "mismatch.json": json.dumps({**catalog, "model_id": "other"}).encode(),
     "unknown.json": json.dumps({**catalog, "unexpected": True}).encode(),
     "duplicate.json": b'{"model_id":"one","model_id":"two"}',
@@ -51,6 +53,9 @@ default = run("default", ["inspect-model"], 0)
 explicit = run("explicit", ["inspect-model", "--manifest", root / "models/catalog/rife46.manifest.json"], 0)
 formatted = run("formatted", ["inspect-model", "--manifest", out / "formatted.json"], 0)
 assert json.loads(default.stdout) == catalog == json.loads(explicit.stdout) == json.loads(formatted.stdout)
+explicit_v422 = run("explicit_v422", ["inspect-model", "--manifest", root / "models/catalog/rife422lite.manifest.json"], 0)
+formatted_v422 = run("formatted_v422", ["inspect-model", "--manifest", out / "formatted_v422.json"], 0)
+assert json.loads(explicit_v422.stdout) == catalog_v422 == json.loads(formatted_v422.stdout)
 for name in ("mismatch", "unknown", "duplicate", "malformed"):
     report = out / (name + "-report.json")
     run(name, ["inspect-model", "--manifest", out / (name + ".json"), "--report", report], 4)

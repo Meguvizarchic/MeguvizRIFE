@@ -121,7 +121,7 @@ void completed(void* c,uint64_t,MgcStatus status,MgrResult* result) {
     auto& value=*static_cast<Completion*>(c);value.status=status;value.result=result;value.count++;
 }
 J interpolate(const J& spec,bool catalogOnly=false,bool benchmark=false) {
-    keys(spec,{"schema_version","model_directory","left","right","alpha","output","precision_profile",
+    keys(spec,{"schema_version","model_directory","model_id","manifest","left","right","alpha","output","precision_profile",
         "flow_scale","guard_flags","execution_flags","optimization_flags","num_threads",
         "shader_request_output_directory","shader_toolchain_lock_hash","shaderpack_directory",
         "shaderpack_manifest_sha256","shader_bindings_file","warmup_seconds","run_seconds","raw_events"});
@@ -129,7 +129,8 @@ J interpolate(const J& spec,bool catalogOnly=false,bool benchmark=false) {
     const auto profile=spec.text("precision_profile");
     const bool reference=profile=="CPU_FP32_REFERENCE";
     const bool cpuFp16=profile=="CPU_FP16_LEGACY",cpu=reference||cpuFp16;
-    require(cpu||profile=="VULKAN_LEGACY_FP16"||profile=="VULKAN_LEGACY_FP32",3,"unsupported_precision_profile");
+    require(cpu||profile=="VULKAN_LEGACY_FP16"||profile=="VULKAN_LEGACY_FP32"||
+        profile=="VULKAN_FP16_STORAGE_FP32_MATH",3,"unsupported_precision_profile");
     size_t consumed=0;const auto alpha=std::stod(spec.at("alpha").str(),&consumed);
     require(consumed==spec.at("alpha").str().size()&&std::isfinite(alpha)&&alpha>=0&&alpha<=1,4,"alpha_range");
     if(benchmark) {
@@ -139,23 +140,42 @@ J interpolate(const J& spec,bool catalogOnly=false,bool benchmark=false) {
     } else require(!spec.has("warmup_seconds")&&!spec.has("run_seconds")&&!spec.has("raw_events"),4,"benchmark_fields_only_for_benchmark");
     const auto a=ppm(fs::u8path(spec.at("left").str())),b=ppm(fs::u8path(spec.at("right").str()));
     require(a.w==b.w&&a.h==b.h,4,"shape_mismatch");
-    const auto manifest=Parser(meguviz::rife::catalog_manifest).parse();
     const auto modelDir=fs::u8path(spec.at("model_directory").str());
     const auto graph=read(modelDir/"flownet.param",1024*1024),weights=read(modelDir/"flownet.bin",32*1024*1024);
+    const meguviz::rife::CatalogEntry* entry=nullptr;
+    if(spec.has("manifest")) {
+        const auto actual=Parser(read(fs::u8path(spec.text("manifest")),65536)).parse();
+        const auto canonical=dump(actual);
+        for(const auto& candidate:meguviz::rife::catalog_entries) {
+            if(canonical==dump(Parser(candidate.manifest_json).parse())){entry=&candidate;break;}
+        }
+        require(entry!=nullptr,4,"manifest_model_mismatch");
+        if(spec.has("model_id")) require(spec.text("model_id")==entry->model_id,4,"model_id_manifest_mismatch");
+    } else if(spec.has("model_id")) {
+        entry=meguviz::rife::find_catalog_by_model_id(spec.text("model_id").c_str());
+        require(entry!=nullptr,4,"unknown_model_id");
+    } else {
+        const auto graphHash=sha256(graph);
+        entry=meguviz::rife::find_catalog_by_graph_sha256(graphHash.c_str());
+        if(!entry) entry=&meguviz::rife::catalog_entries[0];
+    }
+    const auto manifest=Parser(entry->manifest_json).parse();
     // The callback context must outlive Runtime's drain even on an error path.
     Completion completion;Runtime r;MgcRuntimeDesc rd{};rd.header=MGC_HEADER_INIT(MgcRuntimeDesc);rd.provider=cpu?MGC_PROVIDER_NCNN_CPU:MGC_PROVIDER_NCNN_VULKAN;
     rd.memory_budget_bytes=256u*1024u*1024u;check(mgc_runtime_create(&rd,&r.runtime),"runtime");
     MgcDomainDesc dd{};dd.header=MGC_HEADER_INIT(MgcDomainDesc);dd.private_sdk_fingerprint=digest(meguviz::private_sdk_fingerprint());
     check(mgc_domain_acquire(r.runtime,&dd,&r.domain),"domain");
     MgrModelDesc md{};md.header=MGC_HEADER_INIT(MgrModelDesc);
-    md.manifest_utf8=reinterpret_cast<const uint8_t*>(meguviz::rife::catalog_manifest);md.manifest_size=std::strlen(meguviz::rife::catalog_manifest);
+    md.manifest_utf8=reinterpret_cast<const uint8_t*>(entry->manifest_json);md.manifest_size=std::strlen(entry->manifest_json);
     md.graph_data=reinterpret_cast<const uint8_t*>(graph.data());md.graph_size=graph.size();
     md.weights_data=reinterpret_cast<const uint8_t*>(weights.data());md.weights_size=weights.size();
     md.graph_sha256=digest(manifest.at("graph").text("sha256"));md.weights_sha256=digest(manifest.at("weights").text("sha256"));
     md.private_sdk_fingerprint=dd.private_sdk_fingerprint;check(mgr_model_create(r.domain,&md,&r.model),"model");
     MgrPlanDesc pd{};pd.header=MGC_HEADER_INIT(MgrPlanDesc);pd.width=a.w;pd.height=a.h;pd.input_format=MGC_FORMAT_RGB8;
     pd.precision_profile=reference?MGR_PRECISION_FP32_REFERENCE:cpuFp16?MGR_PRECISION_CPU_FP16_LEGACY:
-        profile=="VULKAN_LEGACY_FP16"?MGR_PRECISION_LEGACY_FP16:MGR_PRECISION_VULKAN_FP32_LEGACY;
+        profile=="VULKAN_LEGACY_FP16"?MGR_PRECISION_LEGACY_FP16:
+        profile=="VULKAN_FP16_STORAGE_FP32_MATH"?MGR_PRECISION_VULKAN_FP16_STORAGE_FP32_MATH:
+        MGR_PRECISION_VULKAN_FP32_LEGACY;
     for(const auto* key:{"flow_scale","guard_flags","execution_flags","optimization_flags","num_threads"})
         require(spec.number(key)>=0&&uint64_t(spec.number(key))<=UINT32_MAX,4,"profile_integer_range");
     pd.flow_scale=uint32_t(spec.number("flow_scale",cpu?1:4));
@@ -267,6 +287,7 @@ J interpolate(const J& spec,bool catalogOnly=false,bool benchmark=false) {
         require(warmCount>0&&measureCount>0,9,"benchmark_no_inferred_jobs");
         stream.close();
         return J::O{{"result","OBSERVED"},{"scope","SINGLE_PERSISTENT_SESSION_NOT_PAIRED_PERFORMANCE_QUALIFICATION"},
+            {"model_id",entry->model_id},
             {"measurement_boundary","CPU_MONOTONIC submit through drain, includes wrapper and queue; output hash outside interval"},
             {"warmup_seconds",30},{"run_seconds",120},{"warmup_successful_inferred_jobs",warmCount},{"successful_inferred_jobs",measureCount},
             {"raw_events",rawPath.u8string()},{"raw_events_sha256",sha256(read(rawPath,256*1024*1024))},
@@ -299,7 +320,8 @@ J interpolate(const J& spec,bool catalogOnly=false,bool benchmark=false) {
     void* pixels=nullptr;uint64_t size=0;check(mgc_lease_map(info.output,&pixels,&size),"output_map");
     Image output{a.w,a.h,std::string(static_cast<const char*>(pixels),size_t(size))};check(mgc_lease_unmap(info.output),"output_unmap");
     const auto encoded=encode(output);write(fs::u8path(spec.at("output").str()),encoded);
-    return J::O{{"result","PASS"},{"scope",reference?"CPU_FP32_REFERENCE_REAL_MODEL_ONLY":cpuFp16?"CPU_FP16_LEGACY_EXECUTION_ONLY_UNQUALIFIED":"VULKAN_EXECUTION_ONLY_UNQUALIFIED"},{"algorithm_accepted",true},
+    return J::O{{"result","PASS"},{"scope",reference?"CPU_FP32_REFERENCE_REAL_MODEL_ONLY":cpuFp16?"CPU_FP16_LEGACY_EXECUTION_ONLY_UNQUALIFIED":"VULKAN_EXECUTION_ONLY_UNQUALIFIED"},
+        {"model_id",entry->model_id},{"algorithm_accepted",true},
         {"frame_kind",int64_t(info.frame_kind)},{"input_left_sha256",sha256(a.pixels)},{"input_right_sha256",sha256(b.pixels)},
         {"output_sha256",sha256(encoded)},{"pixel_sha256",sha256(output.pixels)},{"output_bytes",int64_t(encoded.size())},
         {"width",int64_t(a.w)},{"height",int64_t(a.h)},{"alpha",spec.at("alpha")},{"service_wall_ns",int64_t(elapsed)},
@@ -408,7 +430,7 @@ int main(int argc,char** argv) {
         if(!runSpec.empty())protectInput(output_path(runSpec));
         if(!manifestPath.empty())protectInput(output_path(manifestPath));
         auto protectSpecInputs=[&](const J& spec) {
-            for(const auto* key:{"left","right","shader_bindings_file","baseline_report","candidate_report","baseline_output","candidate_output"})
+            for(const auto* key:{"left","right","manifest","shader_bindings_file","baseline_report","candidate_report","baseline_output","candidate_output"})
                 if(spec.has(key)&&!spec.at(key).str().empty())protectInput(output_path(spec.at(key).str()));
             if(spec.has("model_directory")&&!spec.at("model_directory").str().empty()) {
                 const auto dir=output_path(spec.at("model_directory").str());
@@ -422,7 +444,12 @@ int main(int argc,char** argv) {
                 // Apply the same canonical semantic identity check and size
                 // limit as mgr_model_create; this inspects metadata only.
                 const auto actual=Parser(read(fs::u8path(manifestPath),65536)).parse();
-                require(dump(actual)==dump(output),4,"manifest_model_mismatch");
+                const auto canonical=dump(actual);
+                bool matched=false;
+                for(const auto& entry:meguviz::rife::catalog_entries) {
+                    if(canonical==dump(Parser(entry.manifest_json).parse())){matched=true;output=actual;break;}
+                }
+                require(matched,4,"manifest_model_mismatch");
             }
         }
         else if(command=="interpolate") {

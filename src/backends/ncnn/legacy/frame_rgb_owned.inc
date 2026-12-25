@@ -62,7 +62,7 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
             const bool extra=w.scale!=impl_->flowScale;
             if(extra&&(w.scale<0||w.scale>8||!impl_->extraDown[w.scale]))return {Code::InvalidArgument};
             w.downNet=extra?impl_->extraDown[w.scale].get():impl_->downscale.get();w.upNet=extra?impl_->extraUp[w.scale].get():impl_->upscale.get();
-            const int align=32*w.scale;w.paddedWidth=(inputLeft.width+align-1)/align*align;w.paddedHeight=(inputLeft.height+align-1)/align*align;
+            const int align=impl_->options.padding*w.scale;w.paddedWidth=(inputLeft.width+align-1)/align*align;w.paddedHeight=(inputLeft.height+align-1)/align*align;
             w.time.create(w.paddedWidth/w.scale,w.paddedHeight/w.scale,1);if(w.time.empty())return {Code::AllocationFailed};w.time.fill(w.modelTimestep);
             w.commandPath=w.scale!=1||impl_->gpuIo;
             if(!impl_->gpuIo){w.first=inputTensor(inputLeft,w.paddedWidth,w.paddedHeight);w.second=inputTensor(inputRight,w.paddedWidth,w.paddedHeight);if(w.first.empty()||w.second.empty())return {Code::AllocationFailed};}
@@ -118,10 +118,18 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
                             if (id >= 0 && frame.id == id && frame.scale == scale && frame.width == paddedWidth && frame.height == paddedHeight &&
                                 frame.sourceWidth == image.width && frame.sourceHeight == image.height &&
                                 frame.sourceStride == image.strideBytes) hit = &frame;
-                        MGR_OBSERVE_JOB(const int observedInput=target==&full0?0:1;
-                        w.observation.tensorCache[observedInput]=hit?CacheObservation::Hit:
-                            (id<0?CacheObservation::Disabled:CacheObservation::Miss);)
-                        if (hit != nullptr) { *target = hit->full; *reduced = hit->reduced; continue; }
+                        const int observedInput = target == &full0 ? 0 : 1;
+                        if (hit != nullptr) {
+                            MGR_OBSERVE_JOB(w.observation.tensorCache[observedInput] = CacheObservation::Hit;)
+                            *target = hit->full; *reduced = hit->reduced; continue;
+                        }
+                        if (observedInput == 1 && !full0.empty() &&
+                            ((id >= 0 && id == leftId) || (left.data == right.data && left.strideBytes == right.strideBytes)) &&
+                            left.width == right.width && left.height == right.height && left.strideBytes == right.strideBytes) {
+                            MGR_OBSERVE_JOB(w.observation.tensorCache[1] = id < 0 ? CacheObservation::Disabled : CacheObservation::SharedPending;)
+                            *target = full0; *reduced = flowInput0; continue;
+                        }
+                        MGR_OBSERVE_JOB(w.observation.tensorCache[observedInput] = id < 0 ? CacheObservation::Disabled : CacheObservation::Miss;)
                         const std::size_t bytes = (static_cast<std::size_t>(image.height) - 1) * image.strideBytes +
                                                   static_cast<std::size_t>(image.width) * 3u;
                         const int words = static_cast<int>((bytes + 3) / 4);
@@ -196,7 +204,8 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
                 if (scale == 1) {
                     if (estimate.extract("out0", merged, command) != 0) {w.recordError=Code::InferenceFailed;return MGC_INTERNAL_ERROR;}
                 } else {
-                    if (estimate.extract(FlowBlob, flow, command) != 0 || estimate.extract(MaskBlob, mask, command) != 0)
+                    if (estimate.extract(impl_->options.flowBlob.c_str(), flow, command) != 0 ||
+                        estimate.extract(impl_->options.maskBlob.c_str(), mask, command) != 0)
                         {w.recordError=Code::InferenceFailed;return MGC_INTERNAL_ERROR;}
                     if (!impl_->fusedWarp) {
                         up.emplace(upNet->create_extractor());
@@ -246,12 +255,19 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
                         constants[extra].f = modelTimestep;
                         constants[extra + 1].i = w.motionGuard ? 1 : 0;
                         // 整帧亮度变化（闪白、淡入淡出）：抽样通道均值的偏移与增益，供置信度比较时扣除。
-                        double meanL[3] = {0, 0, 0}, meanR[3] = {0, 0, 0};
-                        sampleMeans(left, meanL);
-                        sampleMeans(right, meanR);
-                        for (int c = 0; c < 3; ++c) {
-                            constants[extra + 2 + c].f = static_cast<float>((meanR[c] - meanL[c]) / 255.0);
-                            constants[extra + 5 + c].f = static_cast<float>(meanL[c] > 8.0 ? std::clamp(meanR[c] / meanL[c], 0.0, 8.0) : 1.0);
+                        if (w.motionGuard) {
+                            double meanL[3] = {0, 0, 0}, meanR[3] = {0, 0, 0};
+                            sampleMeans(left, meanL);
+                            sampleMeans(right, meanR);
+                            for (int c = 0; c < 3; ++c) {
+                                constants[extra + 2 + c].f = static_cast<float>((meanR[c] - meanL[c]) / 255.0);
+                                constants[extra + 5 + c].f = static_cast<float>(meanL[c] > 8.0 ? std::clamp(meanR[c] / meanL[c], 0.0, 8.0) : 1.0);
+                            }
+                        } else {
+                            for (int c = 0; c < 3; ++c) {
+                                constants[extra + 2 + c].f = 0.f;
+                                constants[extra + 5 + c].f = 1.f;
+                            }
                         }
                         ncnn::VkMat dispatcher;
                         dispatcher.dims = 1; dispatcher.w = (left.width*left.height+3)/4; dispatcher.h = dispatcher.c = 1;

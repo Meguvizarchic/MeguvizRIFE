@@ -19,6 +19,9 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
             uint32_t inputViewCount=0;
             bool ahbInputs=false;
             bool endpoint=false;
+            bool sharedWithLeft=false;
+            bool needStats=false;
+            bool fusedStage=false;
             ncnn::VkMat raw[2],full[2],reduced[2],summary,flow,mask,merged,planar,packed,flags,patch;
             ncnn::Mat summaryHost,flagsHost,patchHost,time;
             std::vector<ncnn::Mat> hostKeep;
@@ -26,6 +29,50 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
             std::vector<Impl::GpuLeaseFrame> fresh;
             std::array<uint32_t,GuardTiles> patchMask{};
             float offset[3]{},gain[3]{1.f,1.f,1.f};
+        static MgcStatus recordInference(Work& v,Impl& e,ncnn::VkCompute& cmd,const ncnn::Option& opt) {
+            v.extractors.push_back(e.network->create_extractor());auto& estimate=v.extractors.back();estimate.set_light_mode(e.fusedWarp);
+            if(estimate.input("in0",v.reduced[0])||estimate.input("in1",v.reduced[1])||estimate.input("in2",v.time)) return MGC_INTERNAL_ERROR;
+            if(v.scale==1) {if(estimate.extract("out0",v.merged,cmd)) return MGC_INTERNAL_ERROR;}
+            else {
+                if(estimate.extract(e.options.flowBlob.c_str(),v.flow,cmd)||estimate.extract(e.options.maskBlob.c_str(),v.mask,cmd)) return MGC_INTERNAL_ERROR;
+                if(!e.fusedWarp) {
+                    auto* up=v.scale==e.flowScale?e.upscale.get():e.extraUp[v.scale].get();
+                    v.extractors.push_back(up->create_extractor());auto& ex=v.extractors.back();
+                    if(ex.input("in0",v.full[0])||ex.input("in1",v.full[1])||ex.input("flow",v.flow)||ex.input("mask",v.mask)||ex.extract("out0",v.merged,cmd)) return MGC_INTERNAL_ERROR;
+                }
+            }
+            v.packed.create(v.words,size_t(4u),1,e.blobAllocator);
+            ncnn::Mat zeros(2+GuardTiles,size_t(4u));if(v.packed.empty()||zeros.empty()) return MGC_OUT_OF_MEMORY;
+            std::memset(zeros.data,0,(2+GuardTiles)*sizeof(uint32_t));v.hostKeep.push_back(zeros);cmd.record_clone(zeros,v.flags,opt);
+            if(v.flags.empty())return MGC_OUT_OF_MEMORY;
+            if(e.fusedWarp) {
+                if(v.flow.w!=v.pw/v.scale||v.flow.h!=v.ph/v.scale||v.flow.c*v.flow.elempack!=4||
+                    v.mask.w!=v.flow.w||v.mask.h!=v.flow.h||v.mask.c*v.mask.elempack!=1||
+                    (v.flow.elempack!=1&&v.flow.elempack!=4)) return MGC_MODEL_MISMATCH;
+                std::vector<ncnn::vk_constant_type> c(e.rawGpuInput?21:20);
+                c[0].i=v.width;c[1].i=v.height;c[2].i=v.words;c[3].i=v.pw;
+                c[4].i=e.rawGpuInput?v.width*3:int(v.full[0].cstep);c[5].i=e.protectStaticDetails;c[6].i=v.ph;
+                MGR_OBSERVE_JOB(v.diagnostic->staticGuard=e.protectStaticDetails?GuardObservation::Executed:GuardObservation::Disabled;
+                v.diagnostic->motionGuard=v.motionGuard?GuardObservation::Executed:GuardObservation::Disabled;)
+                c[7].i=v.flow.w;c[8].i=v.flow.h;c[9].i=int(v.flow.cstep);c[10].i=v.flow.elempack;c[11].i=v.scale;
+                if(e.rawGpuInput)c[12].i=v.width*3;const int at=e.rawGpuInput?13:12;
+                c[at].f=v.alpha;c[at+1].i=v.motionGuard;
+                for(int j=0;j<3;j++){c[at+2+j].f=v.offset[j];c[at+5+j].f=v.gain[j];}
+                ncnn::VkMat dispatcher;dispatcher.dims=1;dispatcher.w=(v.width*v.height+3)/4;dispatcher.h=dispatcher.c=1;
+                cmd.record_pipeline(e.fused.get(),{v.flow,v.packed,v.flags,e.rawGpuInput?v.raw[0]:v.full[0],e.rawGpuInput?v.raw[1]:v.full[1],v.mask},c,dispatcher);
+            } else {
+                if(v.merged.dims!=3||v.merged.w!=v.pw||v.merged.h!=v.ph||v.merged.c*v.merged.elempack!=3) return MGC_MODEL_MISMATCH;
+                v.planar=v.merged;if(v.merged.elempack!=1)e.device->convert_packing(v.merged,v.planar,1,cmd,opt);
+                if(v.planar.empty())return MGC_OUT_OF_MEMORY;
+                if(v.planar.dims!=3||v.planar.w!=v.pw||v.planar.h!=v.ph||v.planar.c!=3||v.planar.elempack!=1)return MGC_MODEL_MISMATCH;
+                std::vector<ncnn::vk_constant_type> c(7);c[0].i=v.width;c[1].i=v.height;c[2].i=v.words;c[3].i=v.pw;
+                c[4].i=int(v.planar.cstep);c[5].i=int(v.full[0].cstep);c[6].i=e.protectStaticDetails;
+                MGR_OBSERVE_JOB(v.diagnostic->staticGuard=e.protectStaticDetails?GuardObservation::Executed:GuardObservation::Disabled;
+                v.diagnostic->motionGuard=GuardObservation::NotApplicable;)
+                cmd.record_pipeline(e.postproc.get(),{v.planar,v.packed,v.flags,v.full[0],v.full[1]},c,v.packed);
+            }
+            cmd.record_clone(v.flags,v.flagsHost,opt);if(v.flagsHost.empty())return MGC_OUT_OF_MEMORY;return MGC_SUCCESS;
+        }
         ~Work() {
             if(!owner)return;
             meguviz::with_ncnn_domain_cleanup(owner->options.computeDomain,[](void* p,const ncnn::VulkanDevice*) -> MgcStatus {
@@ -60,6 +107,7 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
         if (alphaClass==mgr_detail::Alpha::Invalid) return MGC_INVALID_ARGUMENT;
         w.alpha=static_cast<float>(timestep); w.ids[0]=leftId; w.ids[1]=rightId;
         w.endpoint=mgr_detail::alpha_endpoint(alphaClass);
+        w.sharedWithLeft=(left==right)||(leftId>=0&&rightId==leftId);
         MGR_OBSERVE_JOB(w.diagnostic->endpoint=w.endpoint;
         if(w.endpoint){w.diagnostic->staticGuard=GuardObservation::NotApplicable;w.diagnostic->motionGuard=GuardObservation::NotApplicable;})
         MgcLeaseInfo info{}; info.header=MGC_HEADER_INIT(MgcLeaseInfo);
@@ -77,10 +125,17 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
         else if(flowScale>0&&flowScale!=w.scale) return MGC_INVALID_ARGUMENT;
         MGR_OBSERVE_JOB(w.diagnostic->cacheLookupScale=w.scale;w.diagnostic->effectiveScale=w.endpoint?0:w.scale;)
         if(w.scale!=impl_->flowScale&&(w.scale<1||w.scale>8||!impl_->extraDown[w.scale])) return MGC_INVALID_ARGUMENT;
-        const int align=32*w.scale;
+        const int align=impl_->options.padding*w.scale;
         w.pw=(w.width+align-1)/align*align; w.ph=(w.height+align-1)/align*align;
         w.words=(w.width*w.height*3+3)/4;
         w.began=nowNs();w.motionGuard=impl_->motionGuard;
+        w.needStats=!w.endpoint&&impl_->fusedWarp&&w.motionGuard;
+        w.fusedStage=!w.endpoint&&!w.needStats;
+        if(w.fusedStage) {
+            w.time.create(w.pw/w.scale,w.ph/w.scale,1);
+            if(w.time.empty()) return MGC_OUT_OF_MEMORY;
+            w.time.fill(w.alpha);
+        }
         impl_->unreliablePermille.store(0); impl_->patchedTiles.store(0); impl_->histogramPermille.store(0);
         for(auto& t:impl_->timings) t.store(0);
         w.initialized=true;
@@ -99,15 +154,16 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
                 w.raw[i]=hit->raw;w.full[i]=hit->full;w.reduced[i]=hit->reduced;
             }
             w.inputView[i]=-1;
+            const bool dedupAhb=i==1&&w.ahbInputs&&w.sharedWithLeft;
             // Keep the existing storage validation for CPU bridge and generic GPU callers.
-            if(!hit||!w.ahbInputs) {
+            if(!dedupAhb&&(!hit||!w.ahbInputs)) {
                 w.inputView[i]=int(w.inputViewCount);
                 views[w.inputViewCount++]=inputs[i];
             }
         }
         w.stage=1;w.callbackEntered=false;
         lock.unlock();
-        status=meguviz::with_ncnn_gpu_owned(domain,views,w.inputViewCount,state,[](void* context,meguviz::NcnnGpuScope& scope)->MgcStatus {
+        status=meguviz::with_ncnn_gpu_owned(domain,w.inputViewCount?views:nullptr,w.inputViewCount,state,[](void* context,meguviz::NcnnGpuScope& scope)->MgcStatus {
             auto& v=*static_cast<Work*>(context);std::lock_guard<std::mutex> guard(v.engine->mutex);
             if(v.engine->activeInference!=&v)return MGC_BUSY;
             v.callbackEntered=true; auto& e=*v.engine; auto& cmd=*scope.command; const auto& opt=e.network->opt;
@@ -117,6 +173,11 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
                 if(sourceView&&(sourceView->info.width!=uint32_t(v.width)||sourceView->info.height!=uint32_t(v.height)||
                     !(sourceView->info.access&MGC_ACCESS_READ))) return MGC_INVALID_ARGUMENT;
                 if(!v.raw[i].empty()) {MGR_OBSERVE_JOB(v.diagnostic->tensorCache[i]=CacheObservation::Hit;)continue;}
+                if(i==1&&v.sharedWithLeft&&!v.raw[0].empty()) {
+                    v.raw[1]=v.raw[0];v.full[1]=v.full[0];v.reduced[1]=v.reduced[0];
+                    MGR_OBSERVE_JOB(v.diagnostic->tensorCache[1]=v.ids[1]<0?CacheObservation::Disabled:CacheObservation::SharedPending;)
+                    continue;
+                }
                 if(!sourceView) return MGC_INTERNAL_ERROR;
                 const auto& source=*sourceView;
                 MGR_OBSERVE_JOB(v.diagnostic->tensorCache[i]=v.ids[i]<0?CacheObservation::Disabled:CacheObservation::Miss;)
@@ -160,6 +221,10 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
                 if(v.ids[i]>=0) v.fresh.push_back({v.ids[i],v.width,v.height,v.scale,v.raw[i],v.full[i],v.reduced[i]});
             }
             if(v.endpoint) return MGC_SUCCESS;
+            if(v.fusedStage) {
+                v.prepared=nowNs();
+                return Work::recordInference(v,e,cmd,opt);
+            }
             // Integer summaries use exactly the original RGB8 sample grid. No
             // planar FP16 rounding is allowed into frame brightness/tile policy.
             ncnn::Mat zeros(391,size_t(4u));if(zeros.empty()) return MGC_OUT_OF_MEMORY;
@@ -183,8 +248,8 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
         if(w.stage==1) {
         for(auto& frame:w.fresh) {impl_->leaseFrames[impl_->nextLeaseFrame]=frame;impl_->nextLeaseFrame=(impl_->nextLeaseFrame+1)%3;}
         MGR_OBSERVE_JOB(w.diagnostic->cachePublishObserved=true;w.diagnostic->cachePublishedCount=uint32_t(w.fresh.size());)
-        w.prepared=nowNs();
-        if(!w.endpoint) {
+        if(!w.fusedStage) w.prepared=nowNs();
+        if(w.needStats) {
             if(w.summaryHost.empty()) return MGC_INTERNAL_ERROR;
             const auto* sums=static_cast<const uint32_t*>(w.summaryHost.data);
             const double count=sums[6];if(count<=0) return MGC_INTERNAL_ERROR;
@@ -194,7 +259,7 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
             }
             w.time.create(w.pw/w.scale,w.ph/w.scale,1);if(w.time.empty()) return MGC_OUT_OF_MEMORY;w.time.fill(w.alpha);
         }
-        w.stage=w.endpoint?4:2;
+        w.stage=w.endpoint?4:(w.fusedStage?3:2);
         }
         if(w.stage==2) {
             w.stage=3;w.callbackEntered=false;
@@ -203,48 +268,7 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
                 auto& v=*static_cast<Work*>(context);std::lock_guard<std::mutex> guard(v.engine->mutex);
                 if(v.engine->activeInference!=&v)return MGC_BUSY;
                 v.callbackEntered=true;auto& e=*v.engine;auto& cmd=*scope.command;const auto& opt=e.network->opt;
-                v.extractors.push_back(e.network->create_extractor());auto& estimate=v.extractors.back();estimate.set_light_mode(e.fusedWarp);
-                if(estimate.input("in0",v.reduced[0])||estimate.input("in1",v.reduced[1])||estimate.input("in2",v.time)) return MGC_INTERNAL_ERROR;
-                if(v.scale==1) {if(estimate.extract("out0",v.merged,cmd)) return MGC_INTERNAL_ERROR;}
-                else {
-                    if(estimate.extract(FlowBlob,v.flow,cmd)||estimate.extract(MaskBlob,v.mask,cmd)) return MGC_INTERNAL_ERROR;
-                    if(!e.fusedWarp) {
-                        auto* up=v.scale==e.flowScale?e.upscale.get():e.extraUp[v.scale].get();
-                        v.extractors.push_back(up->create_extractor());auto& ex=v.extractors.back();
-                        if(ex.input("in0",v.full[0])||ex.input("in1",v.full[1])||ex.input("flow",v.flow)||ex.input("mask",v.mask)||ex.extract("out0",v.merged,cmd)) return MGC_INTERNAL_ERROR;
-                    }
-                }
-                v.packed.create(v.words,size_t(4u),1,e.blobAllocator);
-                ncnn::Mat zeros(2+GuardTiles,size_t(4u));if(v.packed.empty()||zeros.empty()) return MGC_OUT_OF_MEMORY;
-                std::memset(zeros.data,0,(2+GuardTiles)*sizeof(uint32_t));v.hostKeep.push_back(zeros);cmd.record_clone(zeros,v.flags,opt);
-                if(v.flags.empty())return MGC_OUT_OF_MEMORY;
-                if(e.fusedWarp) {
-                    if(v.flow.w!=v.pw/v.scale||v.flow.h!=v.ph/v.scale||v.flow.c*v.flow.elempack!=4||
-                        v.mask.w!=v.flow.w||v.mask.h!=v.flow.h||v.mask.c*v.mask.elempack!=1||
-                        (v.flow.elempack!=1&&v.flow.elempack!=4)) return MGC_MODEL_MISMATCH;
-                    std::vector<ncnn::vk_constant_type> c(e.rawGpuInput?21:20);
-                    c[0].i=v.width;c[1].i=v.height;c[2].i=v.words;c[3].i=v.pw;
-                    c[4].i=e.rawGpuInput?v.width*3:int(v.full[0].cstep);c[5].i=e.protectStaticDetails;c[6].i=v.ph;
-                    MGR_OBSERVE_JOB(v.diagnostic->staticGuard=e.protectStaticDetails?GuardObservation::Executed:GuardObservation::Disabled;
-                    v.diagnostic->motionGuard=v.motionGuard?GuardObservation::Executed:GuardObservation::Disabled;)
-                    c[7].i=v.flow.w;c[8].i=v.flow.h;c[9].i=int(v.flow.cstep);c[10].i=v.flow.elempack;c[11].i=v.scale;
-                    if(e.rawGpuInput)c[12].i=v.width*3;const int at=e.rawGpuInput?13:12;
-                    c[at].f=v.alpha;c[at+1].i=v.motionGuard;
-                    for(int j=0;j<3;j++){c[at+2+j].f=v.offset[j];c[at+5+j].f=v.gain[j];}
-                    ncnn::VkMat dispatcher;dispatcher.dims=1;dispatcher.w=(v.width*v.height+3)/4;dispatcher.h=dispatcher.c=1;
-                    cmd.record_pipeline(e.fused.get(),{v.flow,v.packed,v.flags,e.rawGpuInput?v.raw[0]:v.full[0],e.rawGpuInput?v.raw[1]:v.full[1],v.mask},c,dispatcher);
-                } else {
-                    if(v.merged.dims!=3||v.merged.w!=v.pw||v.merged.h!=v.ph||v.merged.c*v.merged.elempack!=3) return MGC_MODEL_MISMATCH;
-                    v.planar=v.merged;if(v.merged.elempack!=1)e.device->convert_packing(v.merged,v.planar,1,cmd,opt);
-                    if(v.planar.empty())return MGC_OUT_OF_MEMORY;
-                    if(v.planar.dims!=3||v.planar.w!=v.pw||v.planar.h!=v.ph||v.planar.c!=3||v.planar.elempack!=1)return MGC_MODEL_MISMATCH;
-                    std::vector<ncnn::vk_constant_type> c(7);c[0].i=v.width;c[1].i=v.height;c[2].i=v.words;c[3].i=v.pw;
-                    c[4].i=int(v.planar.cstep);c[5].i=int(v.full[0].cstep);c[6].i=e.protectStaticDetails;
-                    MGR_OBSERVE_JOB(v.diagnostic->staticGuard=e.protectStaticDetails?GuardObservation::Executed:GuardObservation::Disabled;
-                    v.diagnostic->motionGuard=GuardObservation::NotApplicable;)
-                    cmd.record_pipeline(e.postproc.get(),{v.planar,v.packed,v.flags,v.full[0],v.full[1]},c,v.packed);
-                }
-                cmd.record_clone(v.flags,v.flagsHost,opt);if(v.flagsHost.empty())return MGC_OUT_OF_MEMORY;return MGC_SUCCESS;
+                return Work::recordInference(v,e,cmd,opt);
             },&w);
             lock.lock();
             if(status!=MGC_SUCCESS){
@@ -253,9 +277,10 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
             }
         }
         if(w.stage==3) {
-            const auto* sums=static_cast<const uint32_t*>(w.summaryHost.data);
             if(w.flagsHost.empty()||static_cast<const uint32_t*>(w.flagsHost.data)[0])return MGC_MODEL_MISMATCH;
-            if(impl_->fusedWarp&&w.motionGuard) {
+            if(w.needStats) {
+                if(w.summaryHost.empty())return MGC_INTERNAL_ERROR;
+                const auto* sums=static_cast<const uint32_t*>(w.summaryHost.data);
                 const auto* flags=static_cast<const uint32_t*>(w.flagsHost.data);
                 auto& samples=impl_->guardSampleCounts;
                 samples.update(w.width,w.height);

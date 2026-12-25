@@ -5,7 +5,7 @@ description: 在 C/C++ 原生工程中接入 MeguvizRIFE（1.2.2）双帧插值�
 
 # MeguvizRIFE 接入与迁移
 
-MeguvizRIFE（`1.2.2`）提供面向 C/C++ 的 RIFE v4.6 双帧插值内核，支持 CPU 参考执行与由 MeguvizCompute 托管的 Vulkan GPU 推理。
+MeguvizRIFE（`1.2.2`）提供面向 C/C++ 的 RIFE 双帧插值内核（支持 `rife-v4.6` 与 `rife-v4.22-lite`），支持 CPU 参考执行与由 MeguvizCompute 托管的 Vulkan GPU 推理（含混合精度 `MGR_PRECISION_VULKAN_FP16_STORAGE_FP32_MATH` 与可选图/权重优化标志）。
 
 ## 第 1 阶段：盘点工程现状
 
@@ -25,7 +25,7 @@ MeguvizRIFE（`1.2.2`）提供面向 C/C++ 的 RIFE v4.6 双帧插值内核，�
 | Android 播放器、OES 采集、音画同步与显示调度 | **转交 `MeguvizMedia`（`$meguviz-media`）** | 使用官方单一静态组合 AAR 或 `FrameGenerationSession`，严禁再单独引入第二个 ncnn/RIFE 动态库 |
 | 需零拷贝消费 `MeguvizMemory` 管理的 CPU 像素 | 通过 `MeguvizCompute` / `MeguvizMemory` 的 `host_bridge` 导入为 `MgcLease` 后再交给 RIFE | 未消费 Memory 数据时严禁盲目引入桥接目标 |
 
-模型由调用方自行随应用分发，SDK 与 APK 均不内置权重；所提供文件须与 `models/catalog/rife46.manifest.json` 的体积及双 SHA256 一致。
+模型由调用方自行随应用分发，SDK 与 APK 均不内置权重；所提供文件须与对应模型清单（`models/catalog/rife46.manifest.json` 或 `models/catalog/rife422lite.manifest.json`）的体积及双 SHA256 一致。`rife-v4.22-lite` 在 Vulkan 缩尺度路径下可按需启用 `MGR_OPT_PRUNE_UNUSED_TAIL | MGR_OPT_DIRECT_REDUCED_INPUT | MGR_OPT_FUSE_ADD_LEAKY | MGR_OPT_FOLD_CONV_BETA | MGR_OPT_PRUNE_IDENTITY_OPS`（`31`），或在 CPU 路径启用 `MGR_OPT_FOLD_CONV_BETA | MGR_OPT_PRUNE_IDENTITY_OPS`（`24`），详见 `docs/adr/0004-rife-v422-lite.md`。
 
 ## 第 3 阶段：执行最小迁移与生命周期对齐
 
