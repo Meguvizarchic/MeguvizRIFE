@@ -13,6 +13,7 @@ void main() {
     uint lane=gl_LocalInvocationIndex;
     uint lanes=gl_WorkGroupSize.x*gl_WorkGroupSize.y*gl_WorkGroupSize.z;
     for(uint i=lane;i<SummaryWords;i+=lanes) local_summary[i]=0u;
+    memoryBarrierShared();
     barrier();
 
     int sx=int(gl_GlobalInvocationID.x),sy=int(gl_GlobalInvocationID.y);
@@ -33,6 +34,7 @@ void main() {
         atomicAdd(local_summary[7+tile],diff);
         atomicAdd(local_summary[151+tile],3u);
     }
+    memoryBarrierShared();
     barrier();
 
     for(uint i=lane;i<SummaryWords;i+=lanes) {

@@ -850,7 +850,7 @@ GraphOptResult optimizeGraph(const std::string& rawParam,
         }
     }
 
-    // Pass 5: FUSE_ADD_LEAKY (adjacent single-consumer BinaryOp(Add) + ReLU(slope > 0)).
+    // Pass 5: FUSE_ADD_LEAKY (topological single-consumer BinaryOp(Add) + ReLU(slope > 0)).
     if (config.fuseAddLeaky) {
         const auto maps = buildMaps(nodes);
         for (std::size_t i = 0; i < nodes.size(); ++i) {
@@ -860,11 +860,19 @@ GraphOptResult optimizeGraph(const std::string& rawParam,
             const auto consIt = maps.consumers.find(a.outputs[0]);
             if (consIt == maps.consumers.end() || consIt->second != 1) continue;
             if (!(a.params.empty() || (a.params.size() == 1 && a.params[0].first == 0 && a.params[0].second == "0"))) continue;
-            // Find next non-dropped node.
-            std::size_t nextIdx = i + 1;
-            while (nextIdx < nodes.size() && nodes[nextIdx].dropped) ++nextIdx;
-            if (nextIdx >= nodes.size()) continue;
-            auto& b = nodes[nextIdx];
+            // Find the unique downstream consumer node. Because ReLU is unary and
+            // consumes only a.outputs[0] (already ready at index i), placing the
+            // fused node at index i preserves topological order for all downstream consumers.
+            std::size_t consumerIdx = nodes.size();
+            for (std::size_t j = i + 1; j < nodes.size(); ++j) {
+                if (nodes[j].dropped) continue;
+                for (const auto& inp : nodes[j].inputs) {
+                    if (inp == a.outputs[0]) { consumerIdx = j; break; }
+                }
+                if (consumerIdx != nodes.size()) break;
+            }
+            if (consumerIdx >= nodes.size()) continue;
+            auto& b = nodes[consumerIdx];
             if (b.type == "ReLU" && b.inputs.size() == 1 && b.outputs.size() == 1 && b.inputs[0] == a.outputs[0] &&
                 b.params.size() == 1 && b.params[0].first == 0) {
                 const float slope = parseClassicFloat(b.params[0].second);

@@ -79,7 +79,7 @@ mgr_session_close(session);
 - **统一 GPU 所有权**：移除旧代码中的全局 `ncnn::create_gpu_instance` 与自建 `VkDevice`，统一复用外部 `MgcDomain`；先用 `mgr_query_capabilities` 与实际资源/fence 探测核对能力，再决定配置，不把“实现存在”当成“当前设备已达标”。
 - **描述符与 ABI**：所有描述符结构体必须先清零并用 `MGC_HEADER_INIT(Type)` 填头，不可传截断的尾部字段。
 - **端点直出 vs 推理**：`alpha` 须为 `[0.0, 1.0]` 内的有限 `double`；仅精确 `0.0` / `1.0` 走端点直出（`MGR_RESULT_ENDPOINT`），其余区间值即便在 FP32 下四舍五入接近 0 或 1 仍执行真实推理。
-- **自适应倍率、动态尺寸与统计**：仅当计划启用 `MGR_EXECUTION_ADAPTIVE_FLOW` 且 `pd.flow_scale == 4` 时，单次请求才可指定 `4` / `6` / `8`；启用 `MGR_EXECUTION_DYNAMIC_SHAPE` 必须显式提供 `max_pixels`；`MGR_ENABLE_GROUPED_STATISTICS` 默认为 `OFF`，仅可用于内置 Vulkan shader 的同设备试验对照，加载外部 shaderpack 时禁止开启。
+- **自适应倍率、动态尺寸与统计**：仅当计划启用 `MGR_EXECUTION_ADAPTIVE_FLOW` 且 `pd.flow_scale == 4` 时，单次请求才可指定 `4` / `6` / `8`；启用 `MGR_EXECUTION_DYNAMIC_SHAPE` 必须显式提供 `max_pixels`；`MGR_ENABLE_GROUPED_STATISTICS` 默认为 `ON`（使用工作组共享内存归约统计变体），同时对已绑定旧版非分组统计源码哈希的外部 shaderpack 保持严格校验下的向后兼容。
 - **输出池防回压与残留清理**：RIFE 使用默认 4 槽（可配 1–16 槽）有界输出池；消费者在回调中应尽快调用 `mgr_result_release`（或及时提取数据后再另行保留），长期持有会导致后续提交返回 `MGC_BACKPRESSURE`。`mgr_plan_create` 失败时可能残留已提交的权重上传任务，应在工作线程调用 `mgr_uploads_poll` 推进回收；关闭会话前必须先 `mgr_cancel` 并 `mgr_drain` 等待底层任务结束并归还所有资源。
 - **同步与回退归调用方**：AHB `SYNC_FD` 不可用时不会静默回退 CPU，须由调用方在探测验证备用同步方式后切换，并始终保留原帧或旧路径作为兜底。
 

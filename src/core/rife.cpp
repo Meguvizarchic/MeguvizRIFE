@@ -49,13 +49,13 @@ struct MgrPlan {
     MgcShaderpack* shaderpack = nullptr;
     std::vector<MgrShaderBinding> shader_bindings;
     using CacheKey = std::tuple<uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t>;
-    struct CacheIdentity {int64_t id;uint64_t touch;};
-    std::map<CacheKey,CacheIdentity> cache_ids;
+    struct CacheEntry { CacheKey key{}; int64_t id=-1; uint64_t touch=0; };
+    std::vector<CacheEntry> cache_ids;
     int64_t next_cache_id = 0;
     uint64_t next_cache_touch=0;
     using OutputKey=std::tuple<uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint64_t,uint32_t,uint32_t>;
     struct OutputSlot {
-        OutputKey key{};MgcResource* resource=nullptr;uint64_t length=0;
+        OutputKey key{};MgcResource* resource=nullptr;uint64_t length=0;bool allocating=false;
         ~OutputSlot(){mgc_resource_release(resource);}
     };
     std::mutex output_mutex;
@@ -199,6 +199,8 @@ struct Job {
     std::atomic<unsigned> refs{1};
     MgrPlan* plan;
     MgrRequest request;
+    MgcLeaseInfo left_info{};
+    MgcLeaseInfo right_info{};
     MgrCompletionFn callback;
     void* context;
     MgcContextFn retain_context;
@@ -263,25 +265,32 @@ MgrPlan::CacheKey input_key(const MgcLeaseInfo& i) {
 }
 int64_t input_cache_id(MgrPlan& plan, const MgcLeaseInfo& i) {
     const auto key=input_key(i);
-    if(++plan.next_cache_touch==0){for(auto& entry:plan.cache_ids)entry.second.touch=0;plan.next_cache_touch=1;}
-    const auto found = plan.cache_ids.find(key);
-    if (found != plan.cache_ids.end()) {found->second.touch=plan.next_cache_touch;return found->second.id;}
+    if(++plan.next_cache_touch==0){for(auto& entry:plan.cache_ids)entry.touch=0;plan.next_cache_touch=1;}
+    for(auto& entry:plan.cache_ids) {
+        if(entry.key==key){entry.touch=plan.next_cache_touch;return entry.id;}
+    }
     if(plan.next_cache_id==INT64_MAX)return -1;
-    if(plan.cache_ids.size()>=32){auto oldest=std::min_element(plan.cache_ids.begin(),plan.cache_ids.end(),
-        [](const auto& x,const auto& y){return x.second.touch<y.second.touch;});plan.cache_ids.erase(oldest);}
-    return plan.cache_ids.emplace(key,MgrPlan::CacheIdentity{plan.next_cache_id++,plan.next_cache_touch}).first->second.id;
+    const int64_t id=plan.next_cache_id++;
+    if(plan.cache_ids.size()<32){
+        plan.cache_ids.push_back(MgrPlan::CacheEntry{key,id,plan.next_cache_touch});
+        return id;
+    }
+    auto oldest=std::min_element(plan.cache_ids.begin(),plan.cache_ids.end(),
+        [](const auto& x,const auto& y){return x.touch<y.touch;});
+    *oldest=MgrPlan::CacheEntry{key,id,plan.next_cache_touch};
+    return id;
 }
 MgcStatus reserve_output(MgrPlan& plan,const MgrRequest& request,MgcLease** out,bool private_ahb) {
     *out=nullptr;
-    std::lock_guard<std::mutex> lock(plan.output_mutex);
+    uint64_t domain=0,generation=0;
+    auto status=mgc_domain_identity(plan.model->domain,&domain,&generation);if(status)return status;
+    std::unique_lock<std::mutex> lock(plan.output_mutex);
 #if MGR_SHARED_PLAN_ENABLED
     auto& output_pool=private_ahb?plan.shared_ahb_output_pool:plan.output_pool;
 #else
     (void)private_ahb;
     auto& output_pool=plan.output_pool;
 #endif
-    uint64_t domain=0,generation=0;
-    auto status=mgc_domain_identity(plan.model->domain,&domain,&generation);if(status)return status;
     if(plan.next_output_content==UINT64_MAX)return MGC_OUT_OF_MEMORY;
     const uint64_t content=plan.next_output_content++;
     const MgrPlan::OutputKey key{domain,generation,request.output.width,request.output.height,request.output.format,
@@ -295,6 +304,7 @@ MgcStatus reserve_output(MgrPlan& plan,const MgrRequest& request,MgcLease** out,
     // An independent WRITE lease is the authority to reuse storage. A resource
     // reference count, stale result pointer or guessed GPU fence is not enough.
     for(auto& slot:output_pool) {
+        if(slot->allocating)continue;
         if(!slot->resource){if(!freeSlot)freeSlot=slot.get();continue;}
         if(slot->key!=key)continue;
         status=writing(*slot,out);
@@ -307,7 +317,7 @@ MgcStatus reserve_output(MgrPlan& plan,const MgrRequest& request,MgcLease** out,
     }
     if(!freeSlot) {
         for(auto& slot:output_pool) {
-            if(slot->key==key)continue;
+            if(slot->allocating||!slot->resource||slot->key==key)continue;
             MgcLease* probe=nullptr;status=writing(*slot,&probe);
             if(status==MGC_BUSY)continue;if(status!=MGC_SUCCESS)return status;
             // Old shape may be retired only after exclusive write acquisition.
@@ -318,6 +328,22 @@ MgcStatus reserve_output(MgrPlan& plan,const MgrRequest& request,MgcLease** out,
         }
     }
     if(!freeSlot)return MGC_BACKPRESSURE;
+    freeSlot->allocating=true;
+    // Release output_mutex before slow GPU/AHB allocation (which acquires Compute's
+    // execution slot). The heap-allocated OutputSlot pointer stays stable while
+    // shared_pending > 0 and plan is retained.
+    struct SlotClaim {
+        std::mutex& mutex;
+        MgrPlan::OutputSlot* slot;
+        bool active;
+        ~SlotClaim() {
+            if (active) {
+                std::lock_guard<std::mutex> g(mutex);
+                slot->allocating = false;
+            }
+        }
+    } claim{plan.output_mutex, freeSlot, true};
+    lock.unlock();
     struct Allocation {
         MgrPlan* plan;const MgrRequest* request;uint64_t content;
         MgcResource* resource=nullptr;MgcLease* lease=nullptr;
@@ -347,7 +373,9 @@ MgcStatus reserve_output(MgrPlan& plan,const MgrRequest& request,MgcLease** out,
     MgcLeaseInfo info{};info.header=MGC_HEADER_INIT(MgcLeaseInfo);
     status=mgc_lease_info(allocation.lease,&info);if(status)return status;
     if(info.byte_offset||info.width!=request.output.width||info.height!=request.output.height||info.format!=request.output.format)return MGC_ARTIFACT_MISMATCH;
+    lock.lock();
     freeSlot->resource=allocation.resource;allocation.resource=nullptr;freeSlot->length=info.byte_length;freeSlot->key=key;
+    freeSlot->allocating=false;claim.active=false;
     *out=allocation.lease;allocation.lease=nullptr;return MGC_SUCCESS;
 }
 #if NCNN_VULKAN
@@ -360,9 +388,9 @@ MgcStatus execute_job(void* p, MgcTicket* ticket) {
     if(!serial.owns_lock())return MGC_BUSY;
     if (mgc_private_ticket_cancelled(ticket)) return MGC_CANCELLED;
     try {
-        MgcLeaseInfo left{}, right{};
-        auto s = read_info(job.request.left, left); if (s != MGC_SUCCESS) return s;
-        s = read_info(job.request.right, right); if (s != MGC_SUCCESS) return s;
+        const MgcLeaseInfo& left = job.left_info;
+        const MgcLeaseInfo& right = job.right_info;
+        MgcStatus s = MGC_SUCCESS;
         struct Unmap { MgcLease* lease; ~Unmap() { if (lease) mgc_lease_unmap(lease); } } ua{job.request.left};
         ua.lease = nullptr;
         MgcResourceDesc resource{}; resource.header = MGC_HEADER_INIT(MgcResourceDesc);
@@ -610,6 +638,7 @@ MgcStatus mgr_plan_create(MgrModel* model, const MgrPlanDesc* d, MgrPlan** out) 
     try {
         auto plan = std::make_unique<MgrPlan>();
         mgr_model_retain(model); plan->model = model; plan->desc = *d;
+        plan->cache_ids.reserve(32);
         plan->output_pool.reserve(d->output_pool_capacity?d->output_pool_capacity:4);
         if(d->shaderpack) {
             uint64_t pack_id=0,pack_generation=0,domain_id=0,domain_generation=0;
@@ -827,7 +856,8 @@ static MgcStatus mgr_submit_impl(MgrSession* s, const MgrRequest* d, MgrCompleti
             ++job->plan->shared_pending;job->shared_tracked=true;
         } else if(private_ahb) return MGC_UNSUPPORTED_CAPABILITY;
 #endif
-        job->request = *d; job->callback = completion; job->context = context;
+        job->request = *d; job->left_info = a; job->right_info = b;
+        job->callback = completion; job->context = context;
         job->retain_context = retain_context; job->release_context = release_context;
         const auto reservationBegan=std::chrono::steady_clock::now();
         status=reserve_output(*job->plan,job->request,&job->output_writing,private_ahb);
