@@ -16,8 +16,9 @@ MgcStatus bridge_write(MgrPlan& plan,MgrPlan::BridgeSlot& slot,const MgrPlan::Br
         // physical users are gone. Drop old storage before creating replacement.
         mgc_resource_release(slot.resource);slot.resource=nullptr;slot.length=0;mgc_lease_release(probe);
     }
+    if(!height||stride>(uint64_t(INT32_MAX)*4u-3u)/height)return MGC_INVALID_ARGUMENT;
     MgcResourceDesc d{};d.header=MGC_HEADER_INIT(MgcResourceDesc);d.width=width;d.height=height;d.format=MGC_FORMAT_RGB8;
-    d.usage=MGC_RESOURCE_GPU_BUFFER;d.row_stride_bytes=stride;d.capacity_bytes=(stride*height+3)&~uint64_t(3);
+    d.usage=MGC_RESOURCE_GPU_BUFFER;d.row_stride_bytes=stride;d.capacity_bytes=(stride*height+3u)&~uint64_t(3u);
     auto status=mgc_resource_create(plan.model->domain,&d,&slot.resource);if(status)return status;
     slot.length=d.capacity_bytes;slot.layout=layout;return lease(out);
 }
@@ -71,12 +72,14 @@ MgcStatus gpu_cpu_bridge(MgrPlan& plan,const MgrRequest& request,const MgcLeaseI
         std::array<MgrPlan::BridgeSlot*,3> candidates{};size_t candidateCount=0;
         for(auto& slot:plan.bridge_inputs)if(&slot!=buffers.frames[0] && &slot!=buffers.frames[1])candidates[candidateCount++]=&slot;
         std::sort(candidates.begin(),candidates.begin()+candidateCount,[](const auto* x,const auto* y){return x->age<y->age;});
-        const MgrPlan::BridgeLayout layout{info.domain_id,info.domain_generation,info.width,info.height,info.format,info.row_stride_bytes};
+        const uint64_t tightRow=uint64_t(info.width)*3u;
+        const uint64_t bridgeStride=info.row_stride_bytes>tightRow?tightRow:info.row_stride_bytes;
+        const MgrPlan::BridgeLayout layout{info.domain_id,info.domain_generation,info.width,info.height,info.format,bridgeStride};
         MgcStatus status=MGC_BACKPRESSURE;MgrPlan::BridgeSlot* chosen=nullptr;
         for(size_t candidate=0;candidate<candidateCount;candidate++) {
             auto* slot=candidates[candidate];
             mgc_lease_release(slot->read);slot->read=nullptr;
-            status=bridge_write(plan,*slot,layout,info.width,info.height,info.row_stride_bytes,&buffers.writes[buffers.uploads]);
+            status=bridge_write(plan,*slot,layout,info.width,info.height,bridgeStride,&buffers.writes[buffers.uploads]);
             if(status==MGC_BUSY)continue;if(status!=MGC_SUCCESS)return status;chosen=slot;break;
         }
         if(!chosen)return MGC_BACKPRESSURE;
@@ -84,13 +87,21 @@ MgcStatus gpu_cpu_bridge(MgrPlan& plan,const MgrRequest& request,const MgcLeaseI
         const uint32_t index=buffers.uploads++;
         buffers.fresh[index]=chosen;buffers.keys[index]=key;
         const int words=int(chosen->length/4);
-        if(info.byte_length>=chosen->length&&reinterpret_cast<uintptr_t>(pixels[i])%4==0) {
+        if(info.row_stride_bytes==tightRow&&info.byte_length>=chosen->length&&reinterpret_cast<uintptr_t>(pixels[i])%4==0) {
             buffers.upload[index]=ncnn::Mat(words,const_cast<void*>(pixels[i]),size_t(4u));
         } else {
             chosen->upload_scratch.create(words,size_t(4u));if(chosen->upload_scratch.empty())return MGC_OUT_OF_MEMORY;
             std::memset(chosen->upload_scratch.data,0,size_t(chosen->length));
-            const uint64_t visible=(uint64_t(info.height)-1)*info.row_stride_bytes+uint64_t(info.width)*3;
-            std::memcpy(chosen->upload_scratch.data,pixels[i],size_t(visible));buffers.upload[index]=chosen->upload_scratch;
+            if(info.row_stride_bytes==tightRow) {
+                const uint64_t visible=tightRow*uint64_t(info.height);
+                std::memcpy(chosen->upload_scratch.data,pixels[i],size_t(visible));
+            } else {
+                auto* dst=static_cast<uint8_t*>(chosen->upload_scratch.data);
+                const auto* src=static_cast<const uint8_t*>(pixels[i]);
+                for(uint32_t y=0;y<info.height;++y)
+                    std::memcpy(dst+uint64_t(y)*tightRow,src+uint64_t(y)*info.row_stride_bytes,size_t(tightRow));
+            }
+            buffers.upload[index]=chosen->upload_scratch;
         }
     }
     buffers.initialized=true;

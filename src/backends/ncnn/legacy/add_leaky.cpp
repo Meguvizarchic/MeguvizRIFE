@@ -38,7 +38,8 @@ public:
         if(a.empty()||b.empty()||a.dims!=b.dims||a.w!=b.w||a.h!=b.h||a.c!=b.c||a.d!=b.d||
             a.elemsize!=b.elemsize||a.elempack!=b.elempack||a.cstep!=b.cstep||slot<0||!pipelines_[slot])return -1;
         outputs[0].create_like(a,options.blob_vkallocator);if(outputs[0].empty())return -100;
-        const auto count=a.cstep*a.c;if(count>INT32_MAX)return -1;
+        if(a.c<=0||a.cstep>size_t(INT32_MAX)/size_t(a.c))return -1;
+        const auto count=a.cstep*size_t(a.c);
         std::vector<ncnn::vk_constant_type> c(2);c[0].i=int(count);c[1].f=slope_;
         ncnn::VkMat dispatch;dispatch.dims=1;dispatch.w=int(count);dispatch.h=dispatch.c=1;
         command.record_pipeline(pipelines_[slot].get(),{a,b,outputs[0]},c,dispatch);return 0;

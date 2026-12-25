@@ -192,9 +192,14 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
                     cmd.record_pipeline(e.gpuImageRead.get(),{v.raw[i]},{*source.image},c,v.raw[i]);
                 } else if(source.buffer) {
                     if(source.info.format!=MGC_FORMAT_RGB8&&source.info.format!=MGC_FORMAT_RGBA8) return MGC_UNSUPPORTED_CAPABILITY;
-                    if(source.info.byte_offset>INT32_MAX||source.info.row_stride_bytes>INT32_MAX) return MGC_INVALID_ARGUMENT;
+                    const uint64_t channels=source.info.format==MGC_FORMAT_RGBA8?4u:3u;
+                    const uint64_t rowBytes=uint64_t(v.width)*channels;
+                    if(source.info.byte_offset>INT32_MAX||source.info.row_stride_bytes<rowBytes||source.info.row_stride_bytes>INT32_MAX) return MGC_INVALID_ARGUMENT;
+                    const uint64_t lastRow=(uint64_t(v.height)-1u)*source.info.row_stride_bytes;
+                    const uint64_t maxSpan=uint64_t(INT32_MAX)-source.info.byte_offset;
+                    if(lastRow>maxSpan||rowBytes>maxSpan-lastRow||lastRow+rowBytes>source.info.byte_length) return MGC_INVALID_ARGUMENT;
                     std::vector<ncnn::vk_constant_type> c(6);c[0].i=v.width;c[1].i=v.height;
-                    c[2].i=int(source.info.row_stride_bytes);c[3].i=source.info.format==MGC_FORMAT_RGBA8?4:3;
+                    c[2].i=int(source.info.row_stride_bytes);c[3].i=int(channels);
                     c[4].i=int(source.info.byte_offset);c[5].i=v.words;
                     cmd.record_pipeline(e.gpuUnpack.get(),{*source.buffer,v.raw[i]},c,v.raw[i]);
                 } else return MGC_UNSUPPORTED_CAPABILITY;
@@ -337,9 +342,15 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
             } else if(target.buffer) {
                 if(target.info.byte_offset%4||target.info.byte_offset>INT32_MAX||target.info.row_stride_bytes>INT32_MAX||
                     (target.info.format!=MGC_FORMAT_RGB8&&target.info.format!=MGC_FORMAT_RGBA8))return MGC_UNSUPPORTED_CAPABILITY;
+                const uint64_t channels=target.info.format==MGC_FORMAT_RGBA8?4u:3u;
+                const uint64_t targetBytes=target.info.row_stride_bytes*uint64_t(v.height);
+                if(target.info.row_stride_bytes<uint64_t(v.width)*channels||
+                    targetBytes>uint64_t(INT32_MAX)-3u||
+                    targetBytes>uint64_t(INT32_MAX)-target.info.byte_offset||
+                    targetBytes>target.info.byte_length) return MGC_INVALID_ARGUMENT;
                 std::vector<ncnn::vk_constant_type> c(7);c[0].i=v.width;c[1].i=v.height;c[2].i=int(target.info.row_stride_bytes);
-                c[3].i=target.info.format==MGC_FORMAT_RGBA8?4:3;c[4].i=int(target.info.byte_offset);
-                c[5].i=int((target.info.row_stride_bytes*v.height+3)/4);c[6].i=v.endpoint;
+                c[3].i=int(channels);c[4].i=int(target.info.byte_offset);
+                c[5].i=int((targetBytes+3u)/4u);c[6].i=v.endpoint;
                 ncnn::VkMat dispatcher;dispatcher.dims=1;dispatcher.w=c[5].i;dispatcher.h=dispatcher.c=1;
                 cmd.record_pipeline(e.gpuPatch.get(),{packed,nearest,v.patch,*target.buffer},c,dispatcher);
             } else return MGC_UNSUPPORTED_CAPABILITY;

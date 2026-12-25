@@ -75,6 +75,10 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
                 if(!impl_->gpuIo){w.observation.tensorCache[0]=CacheObservation::NotApplicable;w.observation.tensorCache[1]=CacheObservation::NotApplicable;w.observation.staticGuard=GuardObservation::NotApplicable;w.observation.motionGuard=GuardObservation::NotApplicable;})
             impl_->unreliablePermille.store(0);impl_->patchedTiles.store(0);impl_->histogramPermille.store(0);for(auto& value:impl_->timings)value.store(0);
             w.prepared=nowNs();w.initialized=true;
+        } else {
+            if(inputLeft.data&&inputLeft.width==w.left.width&&inputLeft.height==w.left.height&&inputLeft.strideBytes==w.left.strideBytes)w.left=inputLeft;
+            if(inputRight.data&&inputRight.width==w.right.width&&inputRight.height==w.right.height&&inputRight.strideBytes==w.right.strideBytes)w.right=inputRight;
+            if(target.data&&target.width==w.output.width&&target.height==w.output.height&&target.strideBytes==w.output.strideBytes)w.output=target;
         }
         auto* impl_=w.engine;
         auto& left=w.left;auto& right=w.right;auto& output=w.output;
@@ -348,13 +352,11 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
                         if (movingRing * 3 > ringTiles) patch.fill(false);
                         impl_->histogramPermille.store(w.rgbStats.histogramPermille);
                     }
-                    // No output writes until fence completion and the finite-value flag are validated.
-                    // The download is already a stable tight RGB8 image; avoid an extra 4K staging copy.
-                    for (int y = 0; y < output.height; ++y)
-                        std::memcpy(output.data + static_cast<std::size_t>(y)*output.strideBytes,
-                            static_cast<const std::uint8_t*>(bytes.data)+static_cast<std::size_t>(y)*rowBytes,rowBytes);
+                    // Patch unreliable tiles into the engine-owned tight download before
+                    // writing output so in-place aliased output==left/right stays valid.
                     int patched = 0;
                     const ImageView& nearest = modelTimestep <= 0.5f ? left : right;
+                    auto* tightBytes = static_cast<std::uint8_t*>(bytes.data);
                     for (int t = 0; t < GuardTiles; ++t) {
                         if (!patch[t]) continue;
                         ++patched;
@@ -365,10 +367,14 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
                         const int y0 = (ty * output.height + GuardTilesY - 1) / GuardTilesY;
                         const int y1 = ((ty + 1) * output.height + GuardTilesY - 1) / GuardTilesY;
                         for (int y = y0; y < y1; ++y)
-                            std::memcpy(output.data + static_cast<std::size_t>(y) * output.strideBytes + static_cast<std::size_t>(x0) * 3,
+                            std::memcpy(tightBytes + static_cast<std::size_t>(y) * rowBytes + static_cast<std::size_t>(x0) * 3,
                                 nearest.data + static_cast<std::size_t>(y) * nearest.strideBytes + static_cast<std::size_t>(x0) * 3,
                                 static_cast<std::size_t>(x1 - x0) * 3);
                     }
+                    // No output writes until fence completion, finite-value check, and tile patching complete.
+                    for (int y = 0; y < output.height; ++y)
+                        std::memcpy(output.data + static_cast<std::size_t>(y)*output.strideBytes,
+                            tightBytes+static_cast<std::size_t>(y)*rowBytes,rowBytes);
                     impl_->patchedTiles.store(patched);
                     impl_->timings[0].store(prepared-began);
                     impl_->timings[1].store(inferred-prepared);

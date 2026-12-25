@@ -60,6 +60,7 @@ struct MgrPlan {
     };
     std::mutex output_mutex;
     std::mutex job_mutex;
+    const void* active_job = nullptr;
 #if MGR_SHARED_PLAN_ENABLED
     std::mutex shared_admission_mutex;
     uint64_t shared_pending=0;
@@ -134,6 +135,7 @@ MgcStatus code(legacy::Status s) {
         case legacy::Code::Ok: return MGC_SUCCESS;
         case legacy::Code::InvalidArgument: return MGC_INVALID_ARGUMENT;
         case legacy::Code::Busy: return MGC_BUSY;
+        case legacy::Code::Backpressure: return MGC_BACKPRESSURE;
         case legacy::Code::AllocationFailed: return MGC_OUT_OF_MEMORY;
         case legacy::Code::ArtifactMismatch: return MGC_ARTIFACT_MISMATCH;
         case legacy::Code::IncompatibleDomain: return MGC_INCOMPATIBLE_DOMAIN;
@@ -197,35 +199,67 @@ MgcStatus create_engine(void* p, const DomainDevice* device) {
 }
 struct Job {
     std::atomic<unsigned> refs{1};
-    MgrPlan* plan;
-    MgrRequest request;
+    MgrPlan* plan = nullptr;
+    MgrRequest request{};
     MgcLeaseInfo left_info{};
     MgcLeaseInfo right_info{};
-    MgrCompletionFn callback;
-    void* context;
-    MgcContextFn retain_context;
-    MgcContextFn release_context;
+    MgrCompletionFn callback = nullptr;
+    void* context = nullptr;
+    MgcContextFn retain_context = nullptr;
+    MgcContextFn release_context = nullptr;
     std::unique_ptr<MgrResult> result;
     int64_t bridge_ns[2]{};
 #if defined(MGR_ENABLE_JOB_OBSERVATION)
     legacy::CacheObservation bridge_observation[2]{legacy::CacheObservation::NotApplicable,legacy::CacheObservation::NotApplicable};
 #endif
     MgcLease* output_writing=nullptr;
+    MgcLease* mapped_left=nullptr;
+    MgcLease* mapped_right=nullptr;
+    MgcLease* mapped_output=nullptr;
+    void* mapped_left_ptr=nullptr;
+    void* mapped_right_ptr=nullptr;
+    void* mapped_output_ptr=nullptr;
+    uint64_t mapped_left_size=0;
+    uint64_t mapped_right_size=0;
+    uint64_t mapped_output_size=0;
     std::shared_ptr<void> gpu_work;
 #if MGR_SHARED_PLAN_ENABLED
     bool shared_tracked=false;
 #endif
-    ~Job() { gpu_work.reset();mgc_lease_release(output_writing);
+    void unmap_hosts() noexcept {
+        if(mapped_output){mgc_lease_unmap(mapped_output);mapped_output=nullptr;mapped_output_ptr=nullptr;mapped_output_size=0;}
+        if(mapped_right){mgc_lease_unmap(mapped_right);mapped_right=nullptr;mapped_right_ptr=nullptr;mapped_right_size=0;}
+        if(mapped_left){mgc_lease_unmap(mapped_left);mapped_left=nullptr;mapped_left_ptr=nullptr;mapped_left_size=0;}
+    }
+    void release_active_plan() noexcept {
+        if(!plan)return;
+        std::lock_guard<std::mutex> lock(plan->job_mutex);
+        if(plan->active_job==this)plan->active_job=nullptr;
+    }
+    void release_shared_slot() noexcept {
 #if MGR_SHARED_PLAN_ENABLED
         std::vector<std::unique_ptr<MgrPlan::OutputSlot>> retired_outputs;
-        if(shared_tracked){std::lock_guard<std::mutex> lock(plan->shared_admission_mutex);
-            --plan->shared_pending;
-            if(!plan->shared_pending && !plan->shared_owners && plan->shared_ahb){
-                plan->shared_ahb=false;std::lock_guard<std::mutex> outputs(plan->output_mutex);
-                retired_outputs.swap(plan->shared_ahb_output_pool);
-            }}
+        if(shared_tracked && plan){
+            std::lock_guard<std::mutex> lock(plan->shared_admission_mutex);
+            if(shared_tracked){
+                shared_tracked=false;
+                --plan->shared_pending;
+                if(!plan->shared_pending && !plan->shared_owners && plan->shared_ahb){
+                    plan->shared_ahb=false;std::lock_guard<std::mutex> outputs(plan->output_mutex);
+                    retired_outputs.swap(plan->shared_ahb_output_pool);
+                }
+            }
+        }
 #endif
-        mgr_plan_release(plan); }
+    }
+    ~Job() {
+        gpu_work.reset();
+        unmap_hosts();
+        mgc_lease_release(output_writing);
+        release_active_plan();
+        release_shared_slot();
+        mgr_plan_release(plan);
+    }
 };
 void retain_job(void* p) {
     auto& job = *static_cast<Job*>(p);
@@ -253,9 +287,13 @@ MgcStatus read_info(MgcLease* lease, MgcLeaseInfo& info) {
 }
 bool image_fits(const MgcLeaseInfo& info, const MgrOutputSpec& p, uint32_t format, bool gpu) {
     const uint64_t row = uint64_t(p.width) * (format == MGC_FORMAT_RGBA8 ? 4 : 3);
-    return info.format == format && info.width == p.width && info.height == p.height &&
-        info.row_stride_bytes >= row && info.row_stride_bytes <= UINT64_MAX / p.height &&
-        (uint64_t(p.height) - 1) * info.row_stride_bytes + row <= info.byte_length &&
+    if (info.format != format || info.width != p.width || info.height != p.height ||
+        info.row_stride_bytes < row || info.row_stride_bytes > INT32_MAX || info.byte_offset > INT32_MAX)
+        return false;
+    const uint64_t last_row = (uint64_t(p.height) - 1u) * info.row_stride_bytes;
+    const uint64_t max_span = uint64_t(INT32_MAX) - info.byte_offset;
+    if (last_row > max_span || row > max_span - last_row) return false;
+    return last_row + row <= info.byte_length &&
         (info.access & MGC_ACCESS_READ) && (info.dependency_kind == MGC_DEPENDENCY_READY ||
             (gpu && (info.dependency_kind == MGC_DEPENDENCY_HOST_WAIT || info.dependency_kind == MGC_DEPENDENCY_SYNC_FD)));
 }
@@ -301,6 +339,8 @@ MgcStatus reserve_output(MgrPlan& plan,const MgrRequest& request,MgcLease** out,
         return mgc_lease_create(slot.resource,&d,lease);
     };
     MgrPlan::OutputSlot* freeSlot=nullptr;
+    MgcResource* evictedResource=nullptr;
+    MgcLease* evictedProbe=nullptr;
     // An independent WRITE lease is the authority to reuse storage. A resource
     // reference count, stale result pointer or guessed GPU fence is not enough.
     for(auto& slot:output_pool) {
@@ -321,10 +361,10 @@ MgcStatus reserve_output(MgrPlan& plan,const MgrRequest& request,MgcLease** out,
             MgcLease* probe=nullptr;status=writing(*slot,&probe);
             if(status==MGC_BUSY)continue;if(status!=MGC_SUCCESS)return status;
             // Old shape may be retired only after exclusive write acquisition.
-            // Drop our resource owner and the probe before allocating replacement
-            // so even shape churn cannot temporarily grow the physical pool.
-            mgc_resource_release(slot->resource);slot->resource=nullptr;slot->length=0;
-            mgc_lease_release(probe);freeSlot=slot.get();break;
+            // Detach under output_mutex and release after unlocking so GPU
+            // destruction never takes Compute's execution_slot under output_mutex.
+            evictedResource=slot->resource;slot->resource=nullptr;slot->length=0;
+            evictedProbe=probe;freeSlot=slot.get();break;
         }
     }
     if(!freeSlot)return MGC_BACKPRESSURE;
@@ -344,6 +384,10 @@ MgcStatus reserve_output(MgrPlan& plan,const MgrRequest& request,MgcLease** out,
         }
     } claim{plan.output_mutex, freeSlot, true};
     lock.unlock();
+    // Drop evicted storage before allocating replacement so shape churn cannot
+    // temporarily grow the physical pool, while staying outside output_mutex.
+    mgc_resource_release(evictedResource);
+    mgc_lease_release(evictedProbe);
     struct Allocation {
         MgrPlan* plan;const MgrRequest* request;uint64_t content;
         MgcResource* resource=nullptr;MgcLease* lease=nullptr;
@@ -384,15 +428,37 @@ MgcStatus reserve_output(MgrPlan& plan,const MgrRequest& request,MgcLease** out,
 MgcStatus execute_job(void* p, MgcTicket* ticket) {
     auto& job = *static_cast<Job*>(p);
     if(meguviz::ncnn_domain_is_lost(job.plan->model->domain))return MGC_DEVICE_LOST;
-    std::unique_lock<std::mutex> serial(job.plan->job_mutex,std::try_to_lock);
-    if(!serial.owns_lock())return MGC_BUSY;
+    {
+        std::lock_guard<std::mutex> lock(job.plan->job_mutex);
+        if(job.plan->active_job && job.plan->active_job!=&job) {
+            if(mgc_private_ticket_cancelled(ticket))return MGC_CANCELLED;
+            const auto deferred=mgc_private_ticket_defer(ticket,[](void* ctx,MgcTicket* t)->MgcStatus {
+                if(mgc_private_ticket_cancelled(t))return MGC_SUCCESS;
+                auto& pending=*static_cast<Job*>(ctx);
+                if(meguviz::ncnn_domain_is_lost(pending.plan->model->domain))return MGC_SUCCESS;
+                std::lock_guard<std::mutex> guard(pending.plan->job_mutex);
+                return !pending.plan->active_job||pending.plan->active_job==&pending?MGC_SUCCESS:MGC_BUSY;
+            },&job,1u,MGC_BUSY);
+            return deferred==MGC_SUCCESS?MGC_BUSY:deferred;
+        }
+        job.plan->active_job=&job;
+    }
+    struct ActiveGuard {
+        Job& job;
+        bool keep=false;
+        ~ActiveGuard() {
+            if(!keep) {
+                job.gpu_work.reset();
+                job.unmap_hosts();
+                job.release_active_plan();
+            }
+        }
+    } active{job,false};
     if (mgc_private_ticket_cancelled(ticket)) return MGC_CANCELLED;
     try {
         const MgcLeaseInfo& left = job.left_info;
         const MgcLeaseInfo& right = job.right_info;
         MgcStatus s = MGC_SUCCESS;
-        struct Unmap { MgcLease* lease; ~Unmap() { if (lease) mgc_lease_unmap(lease); } } ua{job.request.left};
-        ua.lease = nullptr;
         MgcResourceDesc resource{}; resource.header = MGC_HEADER_INIT(MgcResourceDesc);
         resource.width = job.request.output.width; resource.height = job.request.output.height;
         resource.format = job.request.output.format; resource.row_stride_bytes = job.request.output.row_stride_bytes;
@@ -403,18 +469,28 @@ MgcStatus execute_job(void* p, MgcTicket* ticket) {
             s = job.plan->engine->processGpu(job.plan->model->domain,job.request.left,job.request.right,writing,
                 job.request.alpha,input_cache_id(*job.plan,left),input_cache_id(*job.plan,right),int(job.request.flow_scale),&job.gpu_work);
         } else {
-            void *a = nullptr, *b = nullptr, *out = nullptr;
-            uint64_t aSize = 0, bSize = 0, outSize = 0;
-            s = mgc_lease_map(job.request.left, &a, &aSize); if (s != MGC_SUCCESS) return s;
-            ua.lease = job.request.left;
-            Unmap ub{nullptr};
-            if (job.request.right == job.request.left) { b = a; bSize = aSize; }
-            else {
-                s = mgc_lease_map(job.request.right, &b, &bSize); if (s != MGC_SUCCESS) return s;
-                ub.lease = job.request.right;
+            if (!job.mapped_left) {
+                s = mgc_lease_map(job.request.left, &job.mapped_left_ptr, &job.mapped_left_size);
+                if (s != MGC_SUCCESS) return s;
+                job.mapped_left = job.request.left;
+                if (job.request.right == job.request.left) {
+                    job.mapped_right_ptr = job.mapped_left_ptr;
+                    job.mapped_right_size = job.mapped_left_size;
+                } else {
+                    s = mgc_lease_map(job.request.right, &job.mapped_right_ptr, &job.mapped_right_size);
+                    if (s != MGC_SUCCESS) return s;
+                    job.mapped_right = job.request.right;
+                }
+                s = mgc_lease_map(writing, &job.mapped_output_ptr, &job.mapped_output_size);
+                if (s != MGC_SUCCESS) return s;
+                job.mapped_output = writing;
             }
-            s = mgc_lease_map(writing, &out, &outSize); if (s != MGC_SUCCESS) return s;
-            Unmap uo{writing};
+            void* a = job.mapped_left_ptr;
+            void* b = job.mapped_right_ptr;
+            void* out = job.mapped_output_ptr;
+            const uint64_t aSize = job.mapped_left_size;
+            const uint64_t bSize = job.mapped_right_size;
+            const uint64_t outSize = job.mapped_output_size;
             if(job.plan->engine->backend()==legacy::Backend::Vulkan &&
                 !(job.plan->desc.execution_flags & MGR_EXECUTION_GPU_IO_DISABLED)) {
 #if NCNN_VULKAN
@@ -436,13 +512,14 @@ MgcStatus execute_job(void* p, MgcTicket* ticket) {
             s = code(status);
             }
         }
-        if(mgc_private_ticket_is_deferred(ticket))return MGC_BUSY;
+        if(mgc_private_ticket_is_deferred(ticket)){active.keep=true;return MGC_BUSY;}
         job.gpu_work.reset();
+        job.unmap_hosts();
         if (s != MGC_SUCCESS || mgc_private_ticket_cancelled(ticket)) return s == MGC_SUCCESS ? MGC_CANCELLED : s;
         auto result = std::make_unique<MgrResult>();
 #if defined(MGR_ENABLE_JOB_OBSERVATION)
-        // Compute's execution slot still protects this shared plan. Copy the
-        // completed observation into the owned result before another job runs.
+        // active_job still protects this shared plan until ActiveGuard exits.
+        // Copy the completed observation into the owned result before another job runs.
         result->observation=job.plan->engine->diagnosticJob();
         result->observation.bridgeCache[0]=job.bridge_observation[0];
         result->observation.bridgeCache[1]=job.bridge_observation[1];
@@ -473,6 +550,7 @@ MgcStatus execute_job(void* p, MgcTicket* ticket) {
 void complete_job(void* p, const MgcCompletion* c) {
     auto& job = *static_cast<Job*>(p);
     auto* result = c->terminal == MGC_TERMINAL_SUCCESS && c->status == MGC_SUCCESS && !c->result_discarded ? job.result.release() : nullptr;
+    if (!result) job.result.reset();
     const auto status = result || c->status != MGC_SUCCESS ? c->status :
         c->result_discarded ? MGC_CANCELLED : MGC_INTERNAL_ERROR;
     if(result&&c->header.abi_major==MGC_ABI_MAJOR&&c->header.struct_size>=offsetof(MgcCompletion,worker_cpu_observed)+sizeof(c->worker_cpu_observed)&&
@@ -872,7 +950,15 @@ static MgcStatus mgr_submit_impl(MgrSession* s, const MgrRequest* d, MgrCompleti
         desc.execute = execute_job; desc.completion = complete_job; desc.context = job;
         desc.retain_context = retain_job; desc.release_context = release_job;
         desc.resume=execute_job;
-        desc.finalize=[](void* p){static_cast<Job*>(p)->gpu_work.reset();};
+        desc.finalize=[](void* p){
+            auto* j=static_cast<Job*>(p);
+            j->gpu_work.reset();
+            j->unmap_hosts();
+            mgc_lease_release(j->output_writing);
+            j->output_writing=nullptr;
+            j->release_active_plan();
+            j->release_shared_slot();
+        };
         desc.batch_event = d->batch_event?batch_job:nullptr;
         status = mgc_private_submit_host_job(s->compute, &desc, ticket);
         if(status!=MGC_ACCEPTED)mgc_lease_release(output_submission);

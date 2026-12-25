@@ -93,7 +93,9 @@ bool layoutValid(const void* data, int width, int height, std::size_t stride,
     const auto h = static_cast<std::size_t>(height);
     if (w > maxPixels / h) return false;
     const auto rowBytes = w * 3u;
-    if (stride < rowBytes || (h > 1 && stride > (std::numeric_limits<std::size_t>::max() - rowBytes) / (h - 1)))
+    constexpr auto maxSignedSpan = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (stride < rowBytes || stride > maxSignedSpan ||
+        (h > 1 && stride > (maxSignedSpan - rowBytes) / (h - 1)))
         return false;
     return (h - 1) * stride + rowBytes <= capacity;
 }
@@ -657,6 +659,7 @@ const char* Status::name() const noexcept {
         case Code::ArtifactMismatch: return "artifact_mismatch";
         case Code::IncompatibleDomain: return "incompatible_domain";
         case Code::DeviceLost: return "device_lost";
+        case Code::Backpressure: return "backpressure";
     }
     return "unknown";
 }
@@ -767,7 +770,7 @@ std::unique_ptr<Engine> Engine::create(const Options& options, Status* status) n
     };
     try {
         if (options.threads < 1 || options.threads > 8 || options.maxPixels == 0 || options.maxPixels > MaxPixels ||
-            options.padding <= 0 || options.padding > 256 ||
+            options.padding < 2 || options.padding > 256 ||
             options.modelId.empty() || options.flowBlob.empty() || options.maskBlob.empty())
             return fail(Code::InvalidArgument);
         if (options.backend != Backend::Cpu && options.backend != Backend::Vulkan) return fail(Code::UnsupportedBackend);
@@ -782,7 +785,8 @@ std::unique_ptr<Engine> Engine::create(const Options& options, Status* status) n
 #if NCNN_VULKAN
         const auto ownership=engine->impl_->initializeOwner();
         if(ownership!=MGC_SUCCESS)return fail(ownership==MGC_OUT_OF_MEMORY?Code::AllocationFailed:
-            ownership==MGC_DEVICE_LOST?Code::DeviceLost:ownership==MGC_BACKPRESSURE||ownership==MGC_BUSY?Code::Busy:Code::IncompatibleDomain);
+            ownership==MGC_DEVICE_LOST?Code::DeviceLost:ownership==MGC_BACKPRESSURE?Code::Backpressure:
+            ownership==MGC_BUSY?Code::Busy:Code::IncompatibleDomain);
 #endif
         if (status != nullptr) *status = {};
         return engine;
