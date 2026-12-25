@@ -60,8 +60,9 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
             if(impl_->adaptiveFlow)w.scale=requestedScale>0?requestedScale:int64_t(inputLeft.width)*inputLeft.height>AdaptiveFlowPixels?8:impl_->flowScale;
             else if(requestedScale>0&&requestedScale!=w.scale)return {Code::InvalidArgument};
             const bool extra=w.scale!=impl_->flowScale;
-            if(extra&&(w.scale<0||w.scale>8||!impl_->extraDown[w.scale]))return {Code::InvalidArgument};
+            if(!impl_->supportsScale(w.scale))return {Code::InvalidArgument};
             w.downNet=extra?impl_->extraDown[w.scale].get():impl_->downscale.get();w.upNet=extra?impl_->extraUp[w.scale].get():impl_->upscale.get();
+            if(w.scale!=1&&((!impl_->rawGpuInput&&!w.downNet)||(!impl_->fusedWarp&&!w.upNet)))return {Code::InvalidArgument};
             const int align=impl_->options.padding*w.scale;w.paddedWidth=(inputLeft.width+align-1)/align*align;w.paddedHeight=(inputLeft.height+align-1)/align*align;
             w.time.create(w.paddedWidth/w.scale,w.paddedHeight/w.scale,1);if(w.time.empty())return {Code::AllocationFailed};w.time.fill(w.modelTimestep);
             w.commandPath=w.scale!=1||impl_->gpuIo;

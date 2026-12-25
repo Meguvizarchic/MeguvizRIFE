@@ -124,7 +124,10 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
         if(impl_->adaptiveFlow) w.scale=flowScale>0?flowScale:uint64_t(w.width)*w.height>AdaptiveFlowPixels?8:impl_->flowScale;
         else if(flowScale>0&&flowScale!=w.scale) return MGC_INVALID_ARGUMENT;
         MGR_OBSERVE_JOB(w.diagnostic->cacheLookupScale=w.scale;w.diagnostic->effectiveScale=w.endpoint?0:w.scale;)
-        if(w.scale!=impl_->flowScale&&(w.scale<1||w.scale>8||!impl_->extraDown[w.scale])) return MGC_INVALID_ARGUMENT;
+        if(!impl_->supportsScale(w.scale)) return MGC_INVALID_ARGUMENT;
+        if(w.scale!=1&&((!impl_->rawGpuInput&&!(w.scale==impl_->flowScale?impl_->downscale:impl_->extraDown[w.scale]))||
+           (!impl_->fusedWarp&&!(w.scale==impl_->flowScale?impl_->upscale:impl_->extraUp[w.scale]))))
+            return MGC_INVALID_ARGUMENT;
         const int align=impl_->options.padding*w.scale;
         w.pw=(w.width+align-1)/align*align; w.ph=(w.height+align-1)/align*align;
         w.words=(w.width*w.height*3+3)/4;

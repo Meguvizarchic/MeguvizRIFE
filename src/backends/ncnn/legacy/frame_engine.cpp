@@ -322,6 +322,7 @@ public:
     bool fusedWarp = false;
     bool rawGpuInput = false;
     bool adaptiveFlow = false;
+    bool supportsScale(int s) const noexcept { return s == flowScale || (adaptiveFlow && (s == 6 || s == 8)); }
     // 运动置信度保护（融合路径）：逐像素回退到未 warp 的时间加权混合，并统计不可靠像素比例。
     std::atomic<bool> motionGuard{true};
 #if defined(MGR_ENABLE_JOB_OBSERVATION)
@@ -878,36 +879,50 @@ Status Engine::loadOwned(ModelView model) noexcept {
             }
         }
 #endif
+        const bool needDown = !impl_->rawGpuInput;
+        const bool needUp = !impl_->fusedWarp;
         for (const int scale : {impl_->flowScale, impl_->adaptiveFlow ? 6 : 1, impl_->adaptiveFlow ? 8 : 1}) {
-            if (scale == 1) continue;
-            auto localDown = std::make_unique<ncnn::Net>();
-            auto localUp = std::make_unique<ncnn::Net>();
-            auto* downscale=localDown.get();auto* upscale=localUp.get();
-            // 下采样只做 Interp：fp16 运算下源坐标超过 2048 时间距为 2 像素，4K 输入会错位取样；改用 fp32 运算
-            // （存储仍为 fp16），代价可忽略。
-            impl_->configureNet(*downscale, false);
-            impl_->configureNet(*upscale);
+            if (scale == 1 || (!needDown && !needUp)) continue;
             const BoundedReader empty(nullptr, 0);
-            const std::string downParam = downscaleParam(scale);
-            const std::string upParam = upscaleParam(scale);
 #if NCNN_VULKAN
             const std::size_t downSlot=scale==impl_->flowScale?1:scale==6?3:5,upSlot=downSlot+1;
-            impl_->uploadParams[downSlot]=downParam;impl_->uploadParams[upSlot]=upParam;
-            // The fixed parent owns both networks before either load may submit.
-            (scale == impl_->flowScale ? impl_->downscale : impl_->extraDown[scale]) = std::move(localDown);
-            (scale == impl_->flowScale ? impl_->upscale : impl_->extraUp[scale]) = std::move(localUp);
-            if (downscale->load_param_mem(downParam.c_str()) != 0 || impl_->loadNetwork(*downscale,empty,downSlot) != 0 ||
-                upscale->register_custom_layer("rife.Warp", detail::createWarp) != 0 ||
-                upscale->load_param_mem(upParam.c_str()) != 0 || impl_->loadNetwork(*upscale,empty,upSlot) != 0)
-                return {Code::ModelLoadFailed};
-#else
-            if (downscale->load_param_mem(downParam.c_str()) != 0 || downscale->load_model(empty) != 0 ||
-                upscale->register_custom_layer("rife.Warp", detail::createWarp) != 0 ||
-                upscale->load_param_mem(upParam.c_str()) != 0 || upscale->load_model(empty) != 0)
-                return {Code::ModelLoadFailed};
-            (scale == impl_->flowScale ? impl_->downscale : impl_->extraDown[scale]) = std::move(localDown);
-            (scale == impl_->flowScale ? impl_->upscale : impl_->extraUp[scale]) = std::move(localUp);
 #endif
+            if (needDown) {
+                auto localDown = std::make_unique<ncnn::Net>();
+                auto* downscale = localDown.get();
+                // 下采样只做 Interp：fp16 运算下源坐标超过 2048 时间距为 2 像素，4K 输入会错位取样；改用 fp32 运算
+                // （存储仍为 fp16），代价可忽略。
+                impl_->configureNet(*downscale, false);
+                const std::string downParam = downscaleParam(scale);
+#if NCNN_VULKAN
+                impl_->uploadParams[downSlot] = downParam;
+                (scale == impl_->flowScale ? impl_->downscale : impl_->extraDown[scale]) = std::move(localDown);
+                if (downscale->load_param_mem(downParam.c_str()) != 0 || impl_->loadNetwork(*downscale, empty, downSlot) != 0)
+                    return {Code::ModelLoadFailed};
+#else
+                if (downscale->load_param_mem(downParam.c_str()) != 0 || downscale->load_model(empty) != 0)
+                    return {Code::ModelLoadFailed};
+                (scale == impl_->flowScale ? impl_->downscale : impl_->extraDown[scale]) = std::move(localDown);
+#endif
+            }
+            if (needUp) {
+                auto localUp = std::make_unique<ncnn::Net>();
+                auto* upscale = localUp.get();
+                impl_->configureNet(*upscale);
+                const std::string upParam = upscaleParam(scale);
+#if NCNN_VULKAN
+                impl_->uploadParams[upSlot] = upParam;
+                (scale == impl_->flowScale ? impl_->upscale : impl_->extraUp[scale]) = std::move(localUp);
+                if (upscale->register_custom_layer("rife.Warp", detail::createWarp) != 0 ||
+                    upscale->load_param_mem(upParam.c_str()) != 0 || impl_->loadNetwork(*upscale, empty, upSlot) != 0)
+                    return {Code::ModelLoadFailed};
+#else
+                if (upscale->register_custom_layer("rife.Warp", detail::createWarp) != 0 ||
+                    upscale->load_param_mem(upParam.c_str()) != 0 || upscale->load_model(empty) != 0)
+                    return {Code::ModelLoadFailed};
+                (scale == impl_->flowScale ? impl_->upscale : impl_->extraUp[scale]) = std::move(localUp);
+#endif
+            }
         }
 #if NCNN_VULKAN
         if (impl_->gpuIo) {
@@ -924,6 +939,8 @@ Status Engine::loadOwned(ModelView model) noexcept {
                 return {Code::UnsupportedBackend};
             };
             for (const auto& source : sources) {
+                if (source.slot == &impl_->preproc && impl_->rawGpuInput) continue;
+                if (source.slot == &impl_->postproc && impl_->fusedWarp) continue;
                 if (source.slot == &impl_->reduce && !impl_->rawGpuInput) continue;
                 auto compileOptions=network->opt;
                 if(source.slot==&impl_->reduce && impl_->options.directReducedInput)compileOptions.use_fp16_arithmetic=false;
@@ -947,6 +964,7 @@ Status Engine::loadOwned(ModelView model) noexcept {
                 {frame_gpu_patch_comp_data,sizeof(frame_gpu_patch_comp_data)-1,&impl_->gpuPatch,64,1,1,MGR_SHADER_GPU_PATCH,"rife/gpu-patch",{1,1,1,1},7},
                 {frame_gpu_image_write_comp_data,sizeof(frame_gpu_image_write_comp_data)-1,&impl_->gpuImageWrite,8,8,1,MGR_SHADER_GPU_IMAGE_WRITE,"rife/gpu-image-write",{1,1,1,2},3}};
             for (const auto& source : gpuSources) {
+                if (source.slot == &impl_->gpuStatistics && !impl_->fusedWarp) continue;
                 const auto status=impl_->makePipeline(source.kernel,source.logical,source.data,source.size,network->opt,
                     source.x,source.y,source.z,source.bindings,source.pushCount,*source.slot);
                 if(status!=MGC_SUCCESS)return pipelineStatus(status);
