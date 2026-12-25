@@ -1,6 +1,6 @@
 # MeguvizRIFE API 与模块速查
 
-本文档整理 MeguvizRIFE `1.2.2` 的 CMake 构建目标、编译选项、模型清单、公开 C ABI 签名、数据结构与 CLI 子命令，均以仓库源码核实为准。
+本文档整理 MeguvizRIFE `1.2.3` 的 CMake 构建目标、编译选项、模型清单、公开 C ABI 签名、数据结构与 CLI 子命令，均以仓库源码核实为准。
 
 ---
 
@@ -9,14 +9,14 @@
 ### 消费方接入
 
 ```cmake
-find_package(MeguvizRIFE 1.2.2 CONFIG REQUIRED)
+find_package(MeguvizRIFE 1.2.3 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE MeguvizRIFE::core)
 ```
 
 - **可用 Target**：
   - `MeguvizRIFE::core`：静态库 `meguviz_rife`，公开 `<meguviz/rife.h>`，传递依赖 `MeguvizCompute::core`。
   - `MeguvizRIFE::ncnn`：接口兼容别名，指向 `MeguvizRIFE::core`。
-- **依赖校验**：`MeguvizRIFEConfig.cmake` 会自动调用 `find_dependency(MeguvizCompute 1.2.2 CONFIG)`，并严格校验 `MeguvizCompute::backend_ncnn_sdk` 的 `INTERFACE_MGC_PRIVATE_SDK_FINGERPRINT` 与 RIFE 构建时记录的 `@MGR_PRIVATE_FP@` 完全一致。
+- **依赖校验**：`MeguvizRIFEConfig.cmake` 会自动调用 `find_dependency(MeguvizCompute 1.2.3 CONFIG)`，并严格校验 `MeguvizCompute::backend_ncnn_sdk` 的 `INTERFACE_MGC_PRIVATE_SDK_FINGERPRINT` 与 RIFE 构建时记录的 `@MGR_PRIVATE_FP@` 完全一致。
 - **工具链与运行库基线**：
   - CMake `3.31+`，C++17（`CMAKE_CXX_STANDARD 17`），PIC 开启。
   - MSVC：`MultiThreaded$<$<CONFIG:Debug>:Debug>`（静态 CRT `/MT` 或 `/MTd`）。
@@ -176,6 +176,6 @@ mgr-cli --version-json
 
 ## 6. 家族仓库协作边界
 
-- **MeguvizCompute（`1.2.2`）**：拥有 `MgcRuntime`、`MgcDomain`、Vulkan 设备与同步原语、`MgcResource`/`MgcLease` 生命周期及底层提交退役；RIFE 绝不自行创建 GPU 实例。
-- **MeguvizMedia（`1.2.2`）**：负责播放器时间线、OES/AHB 采集、呈现调度、音画对齐保护与 Android 组合分发；Android 播放器应直接接入 `MeguvizMedia`。
+- **MeguvizCompute（`1.2.3`）**：拥有 `MgcRuntime`、`MgcDomain`、Vulkan 设备与同步原语、`MgcResource`/`MgcLease` 生命周期及底层提交退役；RIFE 绝不自行创建 GPU 实例。
+- **MeguvizMedia（`1.2.3`）**：负责播放器时间线、OES/AHB 采集、呈现调度、音画对齐保护与 Android 组合分发；Android 播放器应直接接入 `MeguvizMedia`。
 - **MeguvizMemory（`1.2.2`）**：仅当应用已有由 Memory 托管的 CPU 帧且需零拷贝交由 RIFE 时，才经 Memory `adapters/compute_host` 取得 `MgcLease`；无需对接 Memory 时不要引入任何桥接库。

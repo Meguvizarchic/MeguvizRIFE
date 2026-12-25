@@ -1,6 +1,6 @@
 # MeguvizRIFE 迁移对照与排障
 
-本文档提供从旧版 ncnn RIFE（独立 `FrameEngine` / 全局 GPU 实例）迁移到 MeguvizRIFE `1.2.2` 公开 C ABI 的对照范式、生命周期铁律、错误码排查表与安全回退方案。
+本文档提供从旧版 ncnn RIFE（独立 `FrameEngine` / 全局 GPU 实例）迁移到 MeguvizRIFE `1.2.3` 公开 C ABI 的对照范式、生命周期铁律、错误码排查表与安全回退方案。
 
 ---
 

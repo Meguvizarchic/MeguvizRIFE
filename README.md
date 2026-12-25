@@ -2,7 +2,7 @@
 
 # MeguvizRIFE
 
-面向 C/C++ 的 RIFE 双帧插值库（当前版本 `1.2.2`，支持 `rife-v4.6` 与 `rife-v4.22-lite`）。给定相邻两帧与插值位置 `alpha`，生成对应中间帧；提供不依赖 `MeguvizMedia` 的独立 C/C++ 接入，覆盖 CPU 参考实现与由 MeguvizCompute 托管的 Vulkan GPU 推理路径。
+面向 C/C++ 的 RIFE 双帧插值库（当前版本 `1.2.3`，支持 `rife-v4.6` 与 `rife-v4.22-lite`）。给定相邻两帧与插值位置 `alpha`，生成对应中间帧；提供不依赖 `MeguvizMedia` 的独立 C/C++ 接入，覆盖 CPU 参考实现与由 MeguvizCompute 托管的 Vulkan GPU 推理路径。
 
 - 支持混合精度（`MGR_PRECISION_VULKAN_FP16_STORAGE_FP32_MATH`）及 `rife-v4.22-lite` 图/权重优化（`FOLD_CONV_BETA`、`PRUNE_IDENTITY_OPS`、非相邻 `AddLeaky` 融合），并附带对应 `ncnn` 算子裁剪清单。
 - Vulkan 路径默认启用共享内存分组归约统计（`MGR_ENABLE_GROUPED_STATISTICS=ON`，严格校验下向后兼容既有非分组 shaderpack）、四元流场/掩码缓存、LRU 帧缓存与无锁输出池分配。
@@ -10,10 +10,10 @@
 
 ## C/C++ 接入
 
-源码构建前先安装含 ncnn 后端的 [MeguvizCompute SDK](https://github.com/Meguvizarchic/MeguvizCompute)（`1.2.2`），并按构建预设配置 `MEGUVIZ_COMPUTE_PREFIX`。安装完成后，将两份 SDK 的安装目录同时加入 `CMAKE_PREFIX_PATH`。[构建预设](CMakePresets.json) · [完整 CMake 示例](examples/external_consumer/)
+源码构建前先安装含 ncnn 后端的 [MeguvizCompute SDK](https://github.com/Meguvizarchic/MeguvizCompute)（`1.2.3`），并按构建预设配置 `MEGUVIZ_COMPUTE_PREFIX`。安装完成后，将两份 SDK 的安装目录同时加入 `CMAKE_PREFIX_PATH`。[构建预设](CMakePresets.json) · [完整 CMake 示例](examples/external_consumer/)
 
 ```cmake
-find_package(MeguvizRIFE 1.2.2 CONFIG REQUIRED)
+find_package(MeguvizRIFE 1.2.3 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE MeguvizRIFE::core)
 ```
 
