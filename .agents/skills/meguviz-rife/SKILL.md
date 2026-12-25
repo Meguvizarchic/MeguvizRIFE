@@ -1,18 +1,18 @@
 ---
 name: meguviz-rife
-description: 在 C/C++ 原生工程中接入 MeguvizRIFE（1.2.2）双帧插值内核，或将旧版 ncnn RIFE 调用与自建 GPU 实例迁移到公开的模型、计划、会话及结果 C ABI；当需求为 Android 播放器、音画同步、SurfaceTexture 采集或显示调度时，应转交 MeguvizMedia（$meguviz-media）。
+description: 在 C/C++ 原生工程中接入 MeguvizRIFE（1.2.3）双帧插值内核，或将旧版 ncnn RIFE 调用与自建 GPU 实例迁移到公开的模型、计划、会话及结果 C ABI；当需求为 Android 播放器、音画同步、SurfaceTexture 采集或显示调度时，应转交 MeguvizMedia（$meguviz-media）。
 ---
 
 # MeguvizRIFE 接入与迁移
 
-MeguvizRIFE（`1.2.2`）提供面向 C/C++ 的 RIFE 双帧插值内核（支持 `rife-v4.6` 与 `rife-v4.22-lite`），支持 CPU 参考执行与由 MeguvizCompute 托管的 Vulkan GPU 推理（含混合精度 `MGR_PRECISION_VULKAN_FP16_STORAGE_FP32_MATH` 与可选图/权重优化标志）。
+MeguvizRIFE（`1.2.3`）提供面向 C/C++ 的 RIFE 双帧插值内核（支持 `rife-v4.6` 与 `rife-v4.22-lite`），支持 CPU 参考执行与由 MeguvizCompute 托管的 Vulkan GPU 推理（含混合精度 `MGR_PRECISION_VULKAN_FP16_STORAGE_FP32_MATH` 与可选图/权重优化标志）。
 
 ## 第 1 阶段：盘点工程现状
 
 修改任何代码前，先读取消费方的以下配置与源码，并输出简要现状评估：
 
 1. **构建与工具链**：读取工程根 `CMakeLists.txt`、`CMakePresets.json` 与依赖配置，确认 CMake 3.31+、C++17+、目标平台 ABI 及 C++ 运行库（MSVC 须使用 `MultiThreaded$<$<CONFIG:Debug>:Debug>`，Android 须使用 API 27+ 与 `c++_static`）。
-2. **Compute SDK 基线**：确认环境中已安装含 ncnn 后端的 `MeguvizCompute`（`1.2.2`），记录 `MEGUVIZ_COMPUTE_PREFIX` 路径与构建时的 `INTERFACE_MGC_PRIVATE_SDK_FINGERPRINT`（若校验严格，可通过 `MGR_REQUIRED_PRIVATE_SDK_FINGERPRINT` 锁定）。
+2. **Compute SDK 基线**：确认环境中已安装含 ncnn 后端的 `MeguvizCompute`（`1.2.3`），记录 `MEGUVIZ_COMPUTE_PREFIX` 路径与构建时的 `INTERFACE_MGC_PRIVATE_SDK_FINGERPRINT`（若校验严格，可通过 `MGR_REQUIRED_PRIVATE_SDK_FINGERPRINT` 锁定）。
 3. **现有插帧与模型盘点**：定位旧代码中的 `ncnn::create_gpu_instance` / 自建 `VkDevice`、模型加载方式（`flownet.param` / `flownet.bin` 路径）、输入输出像素格式（`RGB8` / `RGBA8`）、内存载体（CPU / GPU Buffer / Android `AHardwareBuffer`）以及任务回调和资源归还点。
 
 ## 第 2 阶段：选择模块与接入依赖
@@ -21,7 +21,7 @@ MeguvizRIFE（`1.2.2`）提供面向 C/C++ 的 RIFE 双帧插值内核（支持 
 
 | 使用场景 | 接入方式与目标 | 边界与说明 |
 | --- | --- | --- |
-| 原生 C/C++ 算法库、离线双图服务或直接调用推理内核 | `find_package(MeguvizRIFE 1.2.2 CONFIG REQUIRED)`，链接 `MeguvizRIFE::core`（或兼容别名 `MeguvizRIFE::ncnn`），包含 `<meguviz/rife.h>` | 仅暴露纯 C ABI，需在 `CMAKE_PREFIX_PATH` 同时包含 MeguvizCompute 与 MeguvizRIFE 安装前缀 |
+| 原生 C/C++ 算法库、离线双图服务或直接调用推理内核 | `find_package(MeguvizRIFE 1.2.3 CONFIG REQUIRED)`，链接 `MeguvizRIFE::core`（或兼容别名 `MeguvizRIFE::ncnn`），包含 `<meguviz/rife.h>` | 仅暴露纯 C ABI，需在 `CMAKE_PREFIX_PATH` 同时包含 MeguvizCompute 与 MeguvizRIFE 安装前缀 |
 | Android 播放器、OES 采集、音画同步与显示调度 | **转交 `MeguvizMedia`（`$meguviz-media`）** | 使用官方单一静态组合 AAR 或 `FrameGenerationSession`，严禁再单独引入第二个 ncnn/RIFE 动态库 |
 | 需零拷贝消费 `MeguvizMemory` 管理的 CPU 像素 | 通过 `MeguvizCompute` / `MeguvizMemory` 的 `host_bridge` 导入为 `MgcLease` 后再交给 RIFE | 未消费 Memory 数据时严禁盲目引入桥接目标 |
 
@@ -93,7 +93,7 @@ mgr_session_close(session);
    cmake --build --preset host-reference
    ctest --preset host-reference --no-tests=error
    ```
-2. **安装后消费工程验证**：按 `examples/external_consumer` 使用 `find_package(MeguvizRIFE 1.2.2 CONFIG REQUIRED)` 独立编译并运行。
+2. **安装后消费工程验证**：按 `examples/external_consumer` 使用 `find_package(MeguvizRIFE 1.2.3 CONFIG REQUIRED)` 独立编译并运行。
 3. **模型清单与双图推理核对**：先运行 `mgr-cli inspect-model`（可加 `--manifest`）核对清单，再备妥本地模型与 P6 PPM 图像运行：
    ```sh
    mgr-cli interpolate --run-spec pair.json --report result.json
