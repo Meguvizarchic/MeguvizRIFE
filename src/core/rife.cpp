@@ -32,6 +32,10 @@ using mgr_detail::J;
 struct MgrModel {
     std::atomic<unsigned> refs{1};
     MgcDomain* domain = nullptr;
+    std::string model_id = "rife-v4.6";
+    std::string flow_blob = "327";
+    std::string mask_blob = "332";
+    int padding = 32;
     std::string graph, weights;
     MgcHash fingerprint{};
     ~MgrModel() { mgc_domain_release(domain); }
@@ -154,28 +158,39 @@ MgcStatus create_engine(void* p, const DomainDevice* device) {
     options.backend = device ? legacy::Backend::Vulkan : legacy::Backend::Cpu;
     options.maxPixels = plan.desc.max_pixels ? size_t(plan.desc.max_pixels) : size_t(plan.desc.width) * plan.desc.height;
     options.threads = plan.desc.num_threads ? int(plan.desc.num_threads) : 1;
+    options.modelId = plan.model->model_id;
+    options.flowBlob = plan.model->flow_blob;
+    options.maskBlob = plan.model->mask_blob;
+    options.padding = plan.model->padding;
     options.pruneUnusedTail = (plan.desc.optimization_flags & MGR_OPT_PRUNE_UNUSED_TAIL) != 0;
     options.directReducedInput = (plan.desc.optimization_flags & MGR_OPT_DIRECT_REDUCED_INPUT) != 0;
     options.fuseAddLeaky = (plan.desc.optimization_flags & MGR_OPT_FUSE_ADD_LEAKY) != 0;
+    options.foldConvBeta = (plan.desc.optimization_flags & MGR_OPT_FOLD_CONV_BETA) != 0;
+    options.pruneIdentityOps = (plan.desc.optimization_flags & MGR_OPT_PRUNE_IDENTITY_OPS) != 0;
     options.shaderpack = plan.shaderpack; options.shaderBindings = plan.shader_bindings;
 #if NCNN_VULKAN
     options.domainDevice = device;
     options.computeDomain = plan.model->domain;
 #endif
     const bool reference = plan.desc.precision_profile == MGR_PRECISION_FP32_REFERENCE;
-    const bool cpu=reference||plan.desc.precision_profile==MGR_PRECISION_CPU_FP16_LEGACY;
+    const bool cpu = reference || plan.desc.precision_profile == MGR_PRECISION_CPU_FP16_LEGACY;
     if (cpu != (device == nullptr)) return MGC_UNSUPPORTED_CAPABILITY;
-    if (!device && (plan.desc.flow_scale != 1 || plan.desc.guard_flags || plan.desc.execution_flags & ~MGR_EXECUTION_DYNAMIC_SHAPE)) return MGC_UNSUPPORTED_CAPABILITY;
+    if (!device && (plan.desc.flow_scale != 1 || plan.desc.guard_flags ||
+        (plan.desc.execution_flags & ~MGR_EXECUTION_DYNAMIC_SHAPE))) return MGC_UNSUPPORTED_CAPABILITY;
     legacy::Status status;
     auto engine = legacy::Engine::create(options, &status);
     if (!engine) return code(status);
     const bool gpuIo = !cpu && !(plan.desc.execution_flags & MGR_EXECUTION_GPU_IO_DISABLED);
     const bool fused = gpuIo && plan.desc.flow_scale > 1 && !(plan.desc.execution_flags & MGR_EXECUTION_SEPARATE_WARP);
-    status = engine->configure(plan.desc.precision_profile == MGR_PRECISION_LEGACY_FP16 ||
-        plan.desc.precision_profile == MGR_PRECISION_CPU_FP16_LEGACY, int(plan.desc.flow_scale), gpuIo,
+    const bool fp16Storage = plan.desc.precision_profile == MGR_PRECISION_LEGACY_FP16 ||
+        plan.desc.precision_profile == MGR_PRECISION_CPU_FP16_LEGACY ||
+        plan.desc.precision_profile == MGR_PRECISION_VULKAN_FP16_STORAGE_FP32_MATH;
+    const bool fp16Arithmetic = plan.desc.precision_profile == MGR_PRECISION_LEGACY_FP16 ||
+        plan.desc.precision_profile == MGR_PRECISION_CPU_FP16_LEGACY;
+    status = engine->configure(fp16Storage, int(plan.desc.flow_scale), gpuIo,
         (plan.desc.guard_flags & MGR_GUARD_STATIC_DETAIL) != 0, fused,
         (plan.desc.execution_flags & MGR_EXECUTION_RAW_GPU_INPUT) != 0 || options.directReducedInput,
-        (plan.desc.execution_flags & MGR_EXECUTION_ADAPTIVE_FLOW) != 0);
+        (plan.desc.execution_flags & MGR_EXECUTION_ADAPTIVE_FLOW) != 0, fp16Arithmetic);
     if (!status.ok()) return code(status);
     engine->setMotionGuard((plan.desc.guard_flags & MGR_GUARD_MOTION) != 0);
     status = engine->load({reinterpret_cast<const uint8_t*>(plan.model->graph.data()), plan.model->graph.size(),
@@ -493,8 +508,16 @@ MgcStatus mgr_model_create(MgcDomain* domain, const MgrModelDesc* d, MgrModel** 
         d->weights_size > 32*1024*1024 || d->required_flags || !zero(d->reserved)) return MGC_INVALID_ARGUMENT;
     try {
         const auto manifest = mgr_detail::Parser(std::string(reinterpret_cast<const char*>(d->manifest_utf8), size_t(d->manifest_size))).parse();
-        const auto expected = mgr_detail::Parser(meguviz::rife::catalog_manifest).parse();
-        if (mgr_detail::dump(manifest) != mgr_detail::dump(expected)) return MGC_MODEL_MISMATCH;
+        const std::string canonicalManifest = mgr_detail::dump(manifest);
+        const meguviz::rife::CatalogEntry* matchedEntry = nullptr;
+        for (const auto& entry : meguviz::rife::catalog_entries) {
+            const auto expected = mgr_detail::Parser(entry.manifest_json).parse();
+            if (canonicalManifest == mgr_detail::dump(expected)) {
+                matchedEntry = &entry;
+                break;
+            }
+        }
+        if (!matchedEntry) return MGC_MODEL_MISMATCH;
         if (d->graph_size != uint64_t(manifest.at("graph").number("size_bytes")) ||
             d->weights_size != uint64_t(manifest.at("weights").number("size_bytes"))) return MGC_MODEL_MISMATCH;
         // Hash the exact snapshots that will be retained by the model.
@@ -507,6 +530,10 @@ MgcStatus mgr_model_create(MgcDomain* domain, const MgrModelDesc* d, MgrModel** 
         if (hex(d->private_sdk_fingerprint) != meguviz::private_sdk_fingerprint()) return MGC_ARTIFACT_MISMATCH;
         auto model = std::make_unique<MgrModel>();
         mgc_domain_retain(domain); model->domain = domain;
+        model->model_id = matchedEntry->model_id;
+        model->flow_blob = matchedEntry->flow_blob;
+        model->mask_blob = matchedEntry->mask_blob;
+        model->padding = matchedEntry->padding;
         model->graph = std::move(graph);
         model->weights = std::move(weights);
         model->fingerprint = d->private_sdk_fingerprint;
@@ -525,7 +552,8 @@ MgcStatus mgr_query_capabilities(MgcDomain* domain, MgrCapabilities* caps) {
     const auto status = mgc_domain_capability(domain,MGC_CAP_VULKAN_COMPUTE,&gpu);
     if (status != MGC_SUCCESS) return status;
     if (gpu.enabled) {
-        value.precision_profiles = (1u<<MGR_PRECISION_LEGACY_FP16)|(1u<<MGR_PRECISION_VULKAN_FP32_LEGACY);
+        value.precision_profiles = (1u<<MGR_PRECISION_LEGACY_FP16)|(1u<<MGR_PRECISION_VULKAN_FP32_LEGACY)|
+            (1u<<MGR_PRECISION_VULKAN_FP16_STORAGE_FP32_MATH);
         value.flow_scales = (1u<<1)|(1u<<2)|(1u<<4)|(1u<<6)|(1u<<8);
         value.input_formats = (1u<<MGC_FORMAT_RGB8)|(1u<<MGC_FORMAT_RGBA8);
         value.guard_flags = MGR_GUARD_STATIC_DETAIL|MGR_GUARD_MOTION;
@@ -561,16 +589,17 @@ MgcStatus mgr_plan_create(MgrModel* model, const MgrPlanDesc* d, MgrPlan** out) 
     if (d->required_flags) return MGC_UNSUPPORTED_ABI;
     const bool dynamic = (d->execution_flags & MGR_EXECUTION_DYNAMIC_SHAPE) != 0;
     if(d->shader_required_flags)return MGC_UNSUPPORTED_ABI;
+    constexpr uint32_t vulkanReducedOptMask = MGR_OPT_PRUNE_UNUSED_TAIL | MGR_OPT_DIRECT_REDUCED_INPUT | MGR_OPT_FUSE_ADD_LEAKY;
     if (!model || (!dynamic && (!d->width || !d->height)) || d->width > 4096 || d->height > 4096 ||
         uint64_t(d->width) * d->height > 4096u * 2160u || (d->input_format != MGC_FORMAT_RGB8 && d->input_format != MGC_FORMAT_RGBA8) ||
         d->required_flags || !zero(d->reserved) || (d->guard_flags & ~3u) ||
         (d->flow_scale != 1 && d->flow_scale != 2 && d->flow_scale != 4 && d->flow_scale != 6 && d->flow_scale != 8) ||
-        (d->precision_profile < MGR_PRECISION_FP32_REFERENCE || d->precision_profile > MGR_PRECISION_CPU_FP16_LEGACY) ||
-        (d->execution_flags & ~31u) || (d->optimization_flags & ~7u) || d->reserved_tail ||
+        (d->precision_profile < MGR_PRECISION_FP32_REFERENCE || d->precision_profile > MGR_PRECISION_VULKAN_FP16_STORAGE_FP32_MATH) ||
+        (d->execution_flags & ~31u) || (d->optimization_flags & ~31u) || d->reserved_tail ||
         d->max_pixels > 4096u*2160u || (dynamic && !d->max_pixels) ||
         (d->max_pixels && d->max_pixels < uint64_t(d->width)*d->height) || d->num_threads > 8 ||
         ((d->execution_flags & MGR_EXECUTION_ADAPTIVE_FLOW) && d->flow_scale != 4) ||
-        (d->optimization_flags && d->flow_scale == 1) ||
+        ((d->optimization_flags & vulkanReducedOptMask) && d->flow_scale == 1) ||
         ((d->optimization_flags & MGR_OPT_DIRECT_REDUCED_INPUT) && (d->execution_flags & MGR_EXECUTION_SEPARATE_WARP)) ||
         d->shader_required_flags || d->shader_binding_count > 64 || d->output_pool_capacity>16 || d->output_pool_reserved ||
         (d->shaderpack && (d->execution_flags & MGR_EXECUTION_GPU_IO_DISABLED)) ||
@@ -579,7 +608,9 @@ MgcStatus mgr_plan_create(MgrModel* model, const MgrPlanDesc* d, MgrPlan** out) 
             (d->execution_flags & MGR_EXECUTION_RAW_GPU_INPUT) || (d->guard_flags & MGR_GUARD_STATIC_DETAIL) ||
             (d->optimization_flags & MGR_OPT_DIRECT_REDUCED_INPUT)))) return MGC_INVALID_ARGUMENT;
     const bool cpu=d->precision_profile==MGR_PRECISION_FP32_REFERENCE||d->precision_profile==MGR_PRECISION_CPU_FP16_LEGACY;
-    if (cpu && (d->input_format != MGC_FORMAT_RGB8 || d->flow_scale != 1 || d->guard_flags || d->optimization_flags || d->shaderpack || (d->execution_flags & ~MGR_EXECUTION_DYNAMIC_SHAPE))) return MGC_UNSUPPORTED_CAPABILITY;
+    if (cpu && (d->input_format != MGC_FORMAT_RGB8 || d->flow_scale != 1 || d->guard_flags ||
+        (d->optimization_flags & vulkanReducedOptMask) || d->shaderpack ||
+        (d->execution_flags & ~MGR_EXECUTION_DYNAMIC_SHAPE))) return MGC_UNSUPPORTED_CAPABILITY;
     try {
         auto plan = std::make_unique<MgrPlan>();
         mgr_model_retain(model); plan->model = model; plan->desc = *d;
@@ -627,9 +658,14 @@ MgcStatus mgr_plan_create(MgrModel* model, const MgrPlanDesc* d, MgrPlan** out) 
 #endif
         const auto s = meguviz::with_ncnn_domain(model->domain, create_engine, plan.get());
         if (s != MGC_SUCCESS) return s;
-        const auto options_hash=mgr_detail::sha256(d->precision_profile==MGR_PRECISION_FP32_REFERENCE && d->num_threads<=1 ?
-            std::string(meguviz::rife::reference_options) : plan->engine->effectiveOptions()+
-                ";optimizations="+std::to_string(d->optimization_flags));
+        const bool frozenV46Reference = model->model_id == "rife-v4.6" &&
+            d->precision_profile == MGR_PRECISION_FP32_REFERENCE &&
+            d->num_threads <= 1 && d->optimization_flags == 0;
+        const auto options_hash = mgr_detail::sha256(frozenV46Reference
+            ? std::string(meguviz::rife::reference_options)
+            : plan->engine->effectiveOptions() +
+                (model->model_id == "rife-v4.6" ? std::string() : (";model=" + model->model_id)) +
+                ";optimizations=" + std::to_string(d->optimization_flags));
         if(!zero(d->effective_options_hash.bytes)&&hex(d->effective_options_hash)!=options_hash)return MGC_ARTIFACT_MISMATCH;
         const auto graph_hash=mgr_detail::sha256(plan->engine->runtimeGraph());
         for(size_t i=0;i<32;i++) {

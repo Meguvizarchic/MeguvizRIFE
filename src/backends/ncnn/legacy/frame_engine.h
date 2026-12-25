@@ -48,9 +48,15 @@ struct Options {
     MgcDomain* computeDomain = nullptr;
     int threads = 1;
     std::size_t maxPixels = 1920u * 1080u;
+    std::string modelId = "rife-v4.6";
+    std::string flowBlob = "327";
+    std::string maskBlob = "332";
+    int padding = 32;
     bool pruneUnusedTail = false;
     bool directReducedInput = false;
     bool fuseAddLeaky = false;
+    bool foldConvBeta = false;
+    bool pruneIdentityOps = false;
     MgcShaderpack* shaderpack = nullptr;
     std::vector<MgrShaderBinding> shaderBindings;
 };
@@ -116,7 +122,7 @@ public:
     // adaptiveFlow（须 flowScale 4）：像素数超过 1920×1080 的帧改用 1/8 光流，使光流输入在各分辨率下都约为
     // 480×270；另载 1/6 与 1/8 的无权重缩放网络，调用方也可逐次指定 4/6/8（1080p 的速度/画质档）。
     Status configure(bool fp16, int flowScale, bool gpuIo, bool protectStaticDetails = false, bool fusedWarp = false,
-                     bool rawGpuInput = false, bool adaptiveFlow = false) noexcept;
+                     bool rawGpuInput = false, bool adaptiveFlow = false, bool fp16Arithmetic = true) noexcept;
     Status load(ModelView model) noexcept;
     // Explicit model-upload retirement. A finite budget applies per transfer;
     // timeout/unknown state preserves all Net/model/allocator ownership.
@@ -154,6 +160,8 @@ public:
     Backend backend() const noexcept;
     bool ready() const noexcept;
     std::string effectiveOptions() const;
+    // Canonical runtime graph payload committed into runtime_graph_hash; when
+    // weights are rewritten it appends '\0' + weight SHA-256 (use data()/size()).
     const std::string& runtimeGraph() const noexcept;
     const std::string& shaderCatalog() const noexcept;
     const std::string& executionInfo() const noexcept;
@@ -167,7 +175,7 @@ private:
     explicit Engine(std::shared_ptr<Impl> impl) noexcept;
     Status loadOwned(ModelView model) noexcept;
     Status configureOwned(bool fp16, int flowScale, bool gpuIo, bool protectStaticDetails,
-                          bool fusedWarp, bool rawGpuInput, bool adaptiveFlow) noexcept;
+                          bool fusedWarp, bool rawGpuInput, bool adaptiveFlow, bool fp16Arithmetic) noexcept;
     Status processRgb8GpuOwned(ImageView left, ImageView right, double timestep, MutableImageView output,
                               std::int64_t leftId, std::int64_t rightId, int flowScale,
                               std::shared_ptr<void>* continuation) noexcept;

@@ -7,6 +7,7 @@
 
 #include "upstream/rife_warp.h"
 #include "add_leaky.h"
+#include "graph_opt.h"
 #include "private/data.hpp"
 #include "private/alpha.hpp"
 #include <meguviz/backend_ncnn_sdk.hpp>
@@ -40,7 +41,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <iomanip>
 #include <limits>
+#include <locale>
 #include <mutex>
 #include <new>
 #include <sstream>
@@ -112,15 +115,19 @@ void copyRgbRows(const std::uint8_t* source, std::size_t sourceStride,
         std::memcpy(target.data + y * target.strideBytes, source + y * sourceStride, rowBytes);
 }
 
-bool modelShapeValid(const ncnn::Net& net, bool reducedOnly = false) {
+bool modelShapeValid(const ncnn::Net& net, bool reducedOnly,
+                     const std::string& flowBlob, const std::string& maskBlob) {
     const auto& inputs = net.input_names();
     const auto& outputs = net.output_names();
     if (inputs.size() != 3) return false;
     if (!reducedOnly && (outputs.size() != 1 || std::strcmp(outputs[0], "out0") != 0)) return false;
     if (reducedOnly) {
-        bool flow=false,mask=false;
-        for(const auto* name:outputs) {flow|=std::strcmp(name,"327")==0;mask|=std::strcmp(name,"332")==0;}
-        if(!flow||!mask) return false;
+        bool flow = false, mask = false;
+        for (const auto* name : outputs) {
+            flow |= std::strcmp(name, flowBlob.c_str()) == 0;
+            mask |= std::strcmp(name, maskBlob.c_str()) == 0;
+        }
+        if (!flow || !mask) return false;
     }
     for (const char* required : {"in0", "in1", "in2"}) {
         bool found = false;
@@ -128,66 +135,6 @@ bool modelShapeValid(const ncnn::Net& net, bool reducedOnly = false) {
         if (!found) return false;
     }
     return true;
-}
-
-// The approved v4.6 graph is hash checked by the public model loader. Only
-// weightless descendants are removed, so the original weight stream is exact.
-std::string pruneTail(const std::string& param) {
-    struct Node {std::string text,type;std::vector<std::string> inputs,outputs;};
-    std::istringstream source(param);int magic=0,layers=0,blobs=0;source>>magic>>layers>>blobs;
-    std::string line;std::getline(source,line);std::vector<Node> nodes;std::map<std::string,size_t> producers;
-    while(std::getline(source,line)) {
-        if(line.empty())continue;std::istringstream row(line);Node node;node.text=line;std::string name;int in=0,out=0;
-        if(!(row>>node.type>>name>>in>>out)||in<0||out<0||in>32||out>32)throw std::runtime_error("graph_shape");
-        std::string blob;
-        for(int i=0;i<in;i++){if(!(row>>blob))throw std::runtime_error("graph_input");node.inputs.push_back(blob);}
-        for(int i=0;i<out;i++){if(!(row>>blob)||!producers.emplace(blob,nodes.size()).second)throw std::runtime_error("graph_output");node.outputs.push_back(blob);}
-        nodes.push_back(std::move(node));
-    }
-    if(int(nodes.size())!=layers)throw std::runtime_error("graph_layers");
-    std::set<size_t> keep;std::function<void(const std::string&)> visit=[&](const std::string& blob) {
-        const auto found=producers.find(blob);if(found==producers.end())throw std::runtime_error("graph_dependency");
-        if(!keep.insert(found->second).second)return;for(const auto& input:nodes[found->second].inputs)visit(input);
-    };
-    visit("327");visit("332");std::set<std::string> outputBlobs;
-    std::string body;
-    for(size_t i=0;i<nodes.size();i++) {
-        if(keep.count(i)){body+=nodes[i].text+"\n";outputBlobs.insert(nodes[i].outputs.begin(),nodes[i].outputs.end());}
-        else if(nodes[i].type!="Split"&&nodes[i].type!="BinaryOp"&&nodes[i].type!="Crop"&&nodes[i].type!="rife.Warp")throw std::runtime_error("weighted_tail");
-    }
-    return "7767517\n"+std::to_string(keep.size())+" "+std::to_string(outputBlobs.size())+"\n"+body;
-}
-
-std::string fuseAddLeaky(const std::string& param) {
-    struct Node {std::string type,name,text;std::vector<std::string> inputs,outputs,params;};
-    std::istringstream source(param);int magic=0,layers=0,blobs=0;source>>magic>>layers>>blobs;
-    std::string line;std::getline(source,line);std::vector<Node> nodes;std::map<std::string,int> consumers;
-    while(std::getline(source,line)) {
-        if(line.empty())continue;std::istringstream row(line);Node n;n.text=line;int in=0,out=0;
-        if(!(row>>n.type>>n.name>>in>>out)||in<0||out<0||in>32||out>32)throw std::runtime_error("fusion_graph");
-        std::string token;for(int i=0;i<in;i++){if(!(row>>token))throw std::runtime_error("fusion_input");n.inputs.push_back(token);consumers[token]++;}
-        for(int i=0;i<out;i++){if(!(row>>token))throw std::runtime_error("fusion_output");n.outputs.push_back(token);}
-        while(row>>token)n.params.push_back(token);nodes.push_back(std::move(n));
-    }
-    if(int(nodes.size())!=layers)throw std::runtime_error("fusion_layers");
-    std::string body;std::set<std::string> outputs;int kept=0;
-    for(size_t i=0;i<nodes.size();i++) {
-        auto& a=nodes[i];bool fused=false;
-        if(i+1<nodes.size()&&a.type=="BinaryOp"&&a.inputs.size()==2&&a.outputs.size()==1&&
-            consumers[a.outputs[0]]==1&&(a.params.empty()||(a.params.size()==1&&a.params[0]=="0=0"))) {
-            auto& b=nodes[i+1];
-            if(b.type=="ReLU"&&b.inputs.size()==1&&b.outputs.size()==1&&b.inputs[0]==a.outputs[0]&&
-                b.params.size()==1&&b.params[0].rfind("0=",0)==0) {
-                const float slope=std::stof(b.params[0].substr(2));
-                if(std::isfinite(slope)&&slope>0.f) {
-                    body+="rife.AddLeaky "+b.name+" 2 1 "+a.inputs[0]+" "+a.inputs[1]+" "+b.outputs[0]+" "+b.params[0]+"\n";
-                    outputs.insert(b.outputs[0]);kept++;i++;fused=true;
-                }
-            }
-        }
-        if(!fused){body+=a.text+"\n";outputs.insert(a.outputs.begin(),a.outputs.end());kept++;}
-    }
-    return "7767517\n"+std::to_string(kept)+" "+std::to_string(outputs.size())+"\n"+body;
 }
 
 Status gpuReady(const ncnn::VulkanDevice* device) {
@@ -302,15 +249,22 @@ void sampleMeans(const ImageView& image, double out[3]) {
 // adaptiveFlow：像素数超过此值的帧用 1/8 光流（1080p 及以下保持 1/4）。
 constexpr std::int64_t AdaptiveFlowPixels = 1920LL * 1080LL;
 
+std::string formatClassicDouble(double value) {
+    std::ostringstream ss;
+    ss.imbue(std::locale::classic());
+    ss << std::setprecision(9) << value;
+    return ss.str();
+}
+
 std::string downscaleParam(int scale) {
-    const std::string factor = std::to_string(1.0 / scale);
+    const std::string factor = formatClassicDouble(1.0 / scale);
     return "7767517\n4 4\nInput in0 0 1 in0\nInput in1 0 1 in1\n"
            "Interp down0 1 1 in0 half0 0=2 1=" + factor + " 2=" + factor + "\n"
            "Interp down1 1 1 in1 half1 0=2 1=" + factor + " 2=" + factor + "\n";
 }
 
 std::string upscaleParam(int scale) {
-    const std::string factor = std::to_string(static_cast<double>(scale));
+    const std::string factor = formatClassicDouble(static_cast<double>(scale));
     return "7767517\n17 19\n"
            "Input in0 0 1 in0\nInput in1 0 1 in1\nInput flow 0 1 flow\nInput mask 0 1 mask\n"
            "Interp upflow 1 1 flow flowup 0=2 1=" + factor + " 2=" + factor + "\n"
@@ -325,9 +279,6 @@ std::string upscaleParam(int scale) {
            "BinaryOp blend0 2 1 w0 m0 a 0=2\nBinaryOp blend1 2 1 w1 minv b 0=2\n"
            "BinaryOp merge 2 1 a b out0\n";
 }
-
-constexpr const char* FlowBlob = "327";
-constexpr const char* MaskBlob = "332";
 
 std::int64_t nowNs() noexcept {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -362,6 +313,7 @@ public:
     std::atomic<bool> loaded{false};
     bool closed = false;
     bool fp16 = false;
+    bool fp16Arithmetic = true;
     int flowScale = 1;
     bool gpuIo = false;
     bool protectStaticDetails = false;
@@ -570,13 +522,13 @@ public:
         blobAllocator = stagingAllocator = nullptr;
 #endif
     }
-    void configureNet(ncnn::Net& net, bool fp16Arithmetic = true) const {
+    void configureNet(ncnn::Net& net, bool allowFp16Arithmetic = true) const {
         net.opt.num_threads = options.threads;
         net.opt.use_vulkan_compute = options.backend == Backend::Vulkan;
         // fp16 仅在显式开启时启用，并由 ncnn 按设备能力再与运算；默认保持 fp32 参考路径。
         net.opt.use_fp16_packed = fp16;
         net.opt.use_fp16_storage = fp16;
-        net.opt.use_fp16_arithmetic = fp16 && fp16Arithmetic;
+        net.opt.use_fp16_arithmetic = fp16 && fp16Arithmetic && allowFp16Arithmetic;
         net.opt.use_bf16_storage = false;
         net.opt.use_int8_inference = false;
 #if NCNN_VULKAN
@@ -728,7 +680,9 @@ std::unique_ptr<Engine> Engine::create(const Options& options, Status* status) n
         return nullptr;
     };
     try {
-        if (options.threads < 1 || options.threads > 8 || options.maxPixels == 0 || options.maxPixels > MaxPixels)
+        if (options.threads < 1 || options.threads > 8 || options.maxPixels == 0 || options.maxPixels > MaxPixels ||
+            options.padding <= 0 || options.padding > 256 ||
+            options.modelId.empty() || options.flowBlob.empty() || options.maskBlob.empty())
             return fail(Code::InvalidArgument);
         if (options.backend != Backend::Cpu && options.backend != Backend::Vulkan) return fail(Code::UnsupportedBackend);
         if (options.backend == Backend::Vulkan) {
@@ -751,29 +705,29 @@ std::unique_ptr<Engine> Engine::create(const Options& options, Status* status) n
 }
 
 Status Engine::configure(bool fp16, int flowScale, bool gpuIo, bool protectStaticDetails, bool fusedWarp, bool rawGpuInput,
-                         bool adaptiveFlow) noexcept {
+                         bool adaptiveFlow, bool fp16Arithmetic) noexcept {
     std::unique_lock<std::mutex> lifetime(impl_->lifecycleMutex,std::try_to_lock);
     if(!lifetime.owns_lock())return {Code::Busy};
 #if NCNN_VULKAN
     if(impl_->options.backend==Backend::Vulkan) {
         if(meguviz::ncnn_domain_is_lost(impl_->options.computeDomain))return {Code::DeviceLost};
         if(!impl_->uploadOwner||impl_->closed||impl_->uploadsPending.load())return {Code::Busy};
-        struct Call { Engine* self;bool fp16;int scale;bool gpu,detail,fused,raw,adaptive;Status result; }
-            call{this,fp16,flowScale,gpuIo,protectStaticDetails,fusedWarp,rawGpuInput,adaptiveFlow,{Code::Busy}};
+        struct Call { Engine* self;bool fp16;int scale;bool gpu,detail,fused,raw,adaptive,fp16Math;Status result; }
+            call{this,fp16,flowScale,gpuIo,protectStaticDetails,fusedWarp,rawGpuInput,adaptiveFlow,fp16Arithmetic,{Code::Busy}};
         const auto status=meguviz::with_ncnn_domain_owner(impl_->uploadOwner,[](void* p,const ncnn::VulkanDevice*) -> MgcStatus {
             auto& c=*static_cast<Call*>(p);
-            c.result=c.self->configureOwned(c.fp16,c.scale,c.gpu,c.detail,c.fused,c.raw,c.adaptive);
+            c.result=c.self->configureOwned(c.fp16,c.scale,c.gpu,c.detail,c.fused,c.raw,c.adaptive,c.fp16Math);
             if(!c.self->impl_->refreshPending())return meguviz::ncnn_domain_owner_pending(c.self->impl_->uploadOwner,false);
             return MGC_BUSY;
         },&call);
         return status==MGC_SUCCESS?call.result:Status{status==MGC_DEVICE_LOST?Code::DeviceLost:status==MGC_OUT_OF_MEMORY?Code::AllocationFailed:Code::Busy};
     }
 #endif
-    return configureOwned(fp16,flowScale,gpuIo,protectStaticDetails,fusedWarp,rawGpuInput,adaptiveFlow);
+    return configureOwned(fp16,flowScale,gpuIo,protectStaticDetails,fusedWarp,rawGpuInput,adaptiveFlow,fp16Arithmetic);
 }
 
 Status Engine::configureOwned(bool fp16, int flowScale, bool gpuIo, bool protectStaticDetails, bool fusedWarp, bool rawGpuInput,
-                              bool adaptiveFlow) noexcept {
+                              bool adaptiveFlow, bool fp16Arithmetic) noexcept {
     std::unique_lock<std::mutex> guard(impl_->mutex, std::try_to_lock);
     if (!guard.owns_lock() || impl_->activeInference) return {Code::Busy};
 #if NCNN_VULKAN
@@ -790,6 +744,7 @@ Status Engine::configureOwned(bool fp16, int flowScale, bool gpuIo, bool protect
     impl_->loaded.store(false);
     impl_->releaseNets();
     impl_->fp16 = fp16;
+    impl_->fp16Arithmetic = fp16Arithmetic;
     impl_->flowScale = flowScale;
     impl_->gpuIo = gpuIo;
     impl_->protectStaticDetails = protectStaticDetails;
@@ -851,11 +806,24 @@ Status Engine::loadOwned(ModelView model) noexcept {
         std::istringstream header(param);
         if (!(header >> magic >> layers >> blobs) || magic != 7767517 || layers <= 0 || layers > 1024 || blobs <= 0 || blobs > 8192)
             return {Code::InvalidModel};
-        if(impl_->options.pruneUnusedTail) {
-            if(impl_->flowScale==1)return {Code::InvalidArgument};
-            param=pruneTail(param);
+        if (impl_->options.pruneUnusedTail && impl_->flowScale == 1) return {Code::InvalidArgument};
+        bool weightsRewritten = false;
+        std::vector<std::uint8_t> rewrittenWeights;
+        if (impl_->options.pruneUnusedTail || impl_->options.pruneIdentityOps ||
+            impl_->options.foldConvBeta || impl_->options.fuseAddLeaky) {
+            GraphOptConfig optCfg;
+            optCfg.flowBlob = impl_->options.flowBlob;
+            optCfg.maskBlob = impl_->options.maskBlob;
+            optCfg.pruneUnusedTail = impl_->options.pruneUnusedTail;
+            optCfg.pruneIdentityOps = impl_->options.pruneIdentityOps;
+            optCfg.foldConvBeta = impl_->options.foldConvBeta;
+            optCfg.fuseAddLeaky = impl_->options.fuseAddLeaky;
+            optCfg.maxWeightBytes = MaxWeightBytes;
+            auto optRes = optimizeGraph(param, model.weights, model.weightsSize, optCfg);
+            param = std::move(optRes.param);
+            weightsRewritten = optRes.weightsRewritten;
+            if (weightsRewritten) rewrittenWeights = std::move(optRes.weights);
         }
-        if(impl_->options.fuseAddLeaky)param=fuseAddLeaky(param);
 #if NCNN_VULKAN
         if (impl_->options.backend == Backend::Vulkan && impl_->blobAllocator == nullptr) {
             impl_->device = impl_->options.domainDevice;
@@ -870,7 +838,8 @@ Status Engine::loadOwned(ModelView model) noexcept {
 #if NCNN_VULKAN
         if(impl_->options.backend==Backend::Vulkan) {
             impl_->uploadParams[0]=param;
-            impl_->uploadWeights.assign(model.weights,model.weights+model.weightsSize);
+            if (weightsRewritten) impl_->uploadWeights = std::move(rewrittenWeights);
+            else impl_->uploadWeights.assign(model.weights, model.weights + model.weightsSize);
             impl_->network=std::move(localNetwork);
         }
 #endif
@@ -878,12 +847,18 @@ Status Engine::loadOwned(ModelView model) noexcept {
         impl_->requestedNetworkOptions=network->opt;
         if (network->register_custom_layer("rife.Warp", detail::createWarp) != 0 ||
             network->register_custom_layer("rife.AddLeaky", detail::createAddLeaky) != 0 ||
-            network->load_param_mem(param.c_str()) != 0 || !modelShapeValid(*network,impl_->options.pruneUnusedTail)) return {Code::InvalidModel};
-        const auto* weightData=model.weights;
+            network->load_param_mem(param.c_str()) != 0 ||
+            !modelShapeValid(*network, impl_->options.pruneUnusedTail, impl_->options.flowBlob, impl_->options.maskBlob))
+            return {Code::InvalidModel};
+        const auto* weightData = weightsRewritten ? rewrittenWeights.data() : model.weights;
+        std::size_t weightSize = weightsRewritten ? rewrittenWeights.size() : model.weightsSize;
 #if NCNN_VULKAN
-        if(impl_->options.backend==Backend::Vulkan)weightData=impl_->uploadWeights.data();
+        if(impl_->options.backend==Backend::Vulkan) {
+            weightData = impl_->uploadWeights.data();
+            weightSize = impl_->uploadWeights.size();
+        }
 #endif
-        BoundedReader weights(weightData, model.weightsSize);
+        BoundedReader weights(weightData, weightSize);
 #if NCNN_VULKAN
         const int loaded = impl_->loadNetwork(*network,weights,0);
 #else
@@ -994,7 +969,9 @@ Status Engine::loadOwned(ModelView model) noexcept {
         }
 #endif
         if(localNetwork)impl_->network=std::move(localNetwork);
-        impl_->graphText = std::move(param);
+        impl_->graphText = weightsRewritten
+            ? (param + std::string("\0", 1) + mgr_detail::sha256(weightData, weightSize))
+            : std::move(param);
         using mgr_detail::J;
         J catalog=impl_->catalogText.empty()?J(J::O{{"schema_version",1},
             {"scope","execution graphs; GPU target facts exist only for actual Vulkan owner kernels"},
@@ -1018,7 +995,8 @@ Status Engine::loadOwned(ModelView model) noexcept {
         graph("upscale",impl_->flowScale,impl_->upscale.get(),false);
         for(int scale=1;scale<=8;scale++){graph("downscale",scale,impl_->extraDown[scale].get(),true);graph("upscale",scale,impl_->extraUp[scale].get(),false);}
         catalog["graphs"]=graphs;catalog["execution_graphs"]=executionGraphs;impl_->catalogText=mgr_detail::dump(catalog);
-        J::O execution={{"schema_version",1},{"effective_options_observed",true},{"graphs",executionGraphs},
+        J::O execution={{"schema_version",1},{"model_id",impl_->options.modelId},
+            {"effective_options_observed",true},{"graphs",executionGraphs},
             {"frame_kind",0},{"stage_ns",J::A{0,0,0}}};
 #if defined(MGR_ENABLE_JOB_OBSERVATION)
         const J activeConfiguration=J::O{{"backend",impl_->options.backend==Backend::Vulkan?"vulkan":"cpu"},
@@ -1089,7 +1067,7 @@ Status Engine::processRgb8(ImageView left, ImageView right, double timestep, Mut
             impl_->unreliablePermille.store(0);
             impl_->patchedTiles.store(0);
             impl_->histogramPermille.store(0);
-            // 全分辨率补到 32×scale 的倍数，低分辨率恰为 32 的倍数，上下采样严格 scale 倍。
+            // 全分辨率补到 padding×scale 的倍数，低分辨率恰为 padding 的倍数，上下采样严格 scale 倍。
             // 光流比例：调用方显式指定（仅自适应模式，须为已载入的 4/6/8），否则按像素数自动选择。
             int scale = impl_->flowScale;
             if (impl_->adaptiveFlow)
@@ -1099,7 +1077,7 @@ Status Engine::processRgb8(ImageView left, ImageView right, double timestep, Mut
             MGR_OBSERVE_JOB(impl_->diagnosticLast.effectiveScale=scale;impl_->diagnosticLast.cacheLookupScale=impl_->gpuIo?scale:0;)
             const bool extra = scale != impl_->flowScale;
             if (extra && (scale < 0 || scale > 8 || !impl_->extraDown[scale])) return {Code::InvalidArgument};
-            const int align = 32 * scale;
+            const int align = impl_->options.padding * scale;
             const int paddedWidth = (left.width + align - 1) / align * align;
             const int paddedHeight = (left.height + align - 1) / align * align;
             ncnn::Mat time(paddedWidth / scale, paddedHeight / scale, 1);

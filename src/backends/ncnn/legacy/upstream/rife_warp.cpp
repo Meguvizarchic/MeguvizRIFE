@@ -94,11 +94,13 @@ int Warp::forward(const std::vector<ncnn::VkMat>& input, std::vector<ncnn::VkMat
     result.create(image.w, image.h, image.c, image.elemsize, image.elempack, options.blob_vkallocator);
     if (result.empty()) return -100;
     std::vector<ncnn::VkMat> bindings{image, flow, result};
-    std::vector<ncnn::vk_constant_type> constants(4);
+    std::vector<ncnn::vk_constant_type> constants(6);
     constants[0].i = result.w;
     constants[1].i = result.h;
     constants[2].i = result.c;
     constants[3].i = static_cast<int>(result.cstep);
+    constants[4].i = static_cast<int>(flow.cstep);
+    constants[5].i = static_cast<int>(image.cstep);
     command.record_pipeline(pipelines_[slot].get(), bindings, constants, result);
     return 0;
 }

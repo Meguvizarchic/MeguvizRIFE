@@ -23,7 +23,8 @@ typedef struct MgrSession MgrSession;
 typedef struct MgrResult MgrResult;
 enum { MGR_RESULT_INFERRED = 1, MGR_RESULT_ENDPOINT = 2, MGR_RESULT_GUARD_BYPASS = 3 };
 enum { MGR_PRECISION_FP32_REFERENCE = 1, MGR_PRECISION_LEGACY_FP16 = 2,
-       MGR_PRECISION_VULKAN_FP32_LEGACY = 3, MGR_PRECISION_CPU_FP16_LEGACY = 4 };
+       MGR_PRECISION_VULKAN_FP32_LEGACY = 3, MGR_PRECISION_CPU_FP16_LEGACY = 4,
+       MGR_PRECISION_VULKAN_FP16_STORAGE_FP32_MATH = 5 };
 enum { MGR_GUARD_STATIC_DETAIL = 1, MGR_GUARD_MOTION = 2 };
 /* Observation describes a branch reached by a completed request. UNKNOWN is
  * unobserved; NOT_APPLICABLE and DISABLED are distinct from a cache miss. */
@@ -37,7 +38,8 @@ enum { MGR_GUARD_OBSERVATION_UNKNOWN = 0, MGR_GUARD_OBSERVATION_NOT_APPLICABLE =
 enum { MGR_EXECUTION_ADAPTIVE_FLOW = 1, MGR_EXECUTION_DYNAMIC_SHAPE = 2,
        MGR_EXECUTION_SEPARATE_WARP = 4, MGR_EXECUTION_RAW_GPU_INPUT = 8,
        MGR_EXECUTION_GPU_IO_DISABLED = 16 };
-enum { MGR_OPT_PRUNE_UNUSED_TAIL = 1, MGR_OPT_DIRECT_REDUCED_INPUT = 2, MGR_OPT_FUSE_ADD_LEAKY = 4 };
+enum { MGR_OPT_PRUNE_UNUSED_TAIL = 1, MGR_OPT_DIRECT_REDUCED_INPUT = 2, MGR_OPT_FUSE_ADD_LEAKY = 4,
+       MGR_OPT_FOLD_CONV_BETA = 8, MGR_OPT_PRUNE_IDENTITY_OPS = 16 };
 enum { MGR_QUALIFICATION_UNVERIFIED = 0, MGR_QUALIFICATION_REFERENCE = 1 };
 enum { MGR_SHADER_PREPROC = 1, MGR_SHADER_POSTPROC = 2, MGR_SHADER_REDUCE = 3,
        MGR_SHADER_FUSED = 4, MGR_SHADER_GPU_UNPACK = 5, MGR_SHADER_GPU_IMAGE_READ = 6,
@@ -214,13 +216,14 @@ MGR_API MgcStatus mgr_plan_describe(MgrPlan *plan, MgrPlanInfo *info);
  * and selection events. graphs[] is available for CPU/GPU compatibility plans;
  * CPU plans have no GPU variants/facts. No synthetic GPU facts are produced. */
 MGR_API MgcStatus mgr_plan_shader_catalog(MgrPlan *plan, const char **borrowed_utf8, uint64_t *size_bytes);
-/* Short immutable execution identity. schema_version=1; graphs has seven fixed
- * main/downscale/upscale/downscale_6/upscale_6/downscale_8/upscale_8 keys, absent
- * graphs are null, present graphs contain the 19 actual Options fields (15
- * shader booleans plus num_threads/use_vulkan_compute/use_packing_layout/
- * use_int8_inference). effective_options_observed is true only for a ready plan.
- * frame_kind=0 and stage_ns=0 are plan defaults; a job owner overlays
- * its actual per-job result. Only canonical graphs belongs in Options identity. */
+/* Short immutable execution identity. schema_version=1; includes model_id and
+ * graphs with seven fixed main/downscale/upscale/downscale_6/upscale_6/
+ * downscale_8/upscale_8 keys, absent graphs are null, present graphs contain
+ * the 19 actual Options fields (15 shader booleans plus num_threads/
+ * use_vulkan_compute/use_packing_layout/use_int8_inference).
+ * effective_options_observed is true only for a ready plan. frame_kind=0 and
+ * stage_ns=0 are plan defaults; a job owner overlays its actual per-job result.
+ * Only canonical graphs belongs in Options identity. */
 MGR_API MgcStatus mgr_plan_execution_info(MgrPlan *plan, const char **borrowed_utf8, uint64_t *size_bytes);
 MGR_API void mgr_plan_retain(MgrPlan *plan);
 MGR_API void mgr_plan_release(MgrPlan *plan);

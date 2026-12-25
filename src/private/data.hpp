@@ -108,7 +108,7 @@ class ExclusiveFile {
  }
 };
 inline void write(const std::filesystem::path&p,const std::string&s){ExclusiveFile f(p);f.append(s);f.close();}
-inline std::string sha256(const std::string& input) {
+inline std::string sha256(const void* data, size_t size) {
     static constexpr uint32_t constants[64] = {
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -159,18 +159,18 @@ inline std::string sha256(const std::string& input) {
             state[i] += result[i];
     };
 
-    const auto* bytes = reinterpret_cast<const uint8_t*>(input.data());
-    const size_t whole_blocks = input.size() / 64;
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    const size_t whole_blocks = size / 64;
     for (size_t block = 0; block < whole_blocks; ++block)
         compress(bytes + block * 64);
 
     // Only the final partial block and its padding need temporary storage.
     uint8_t tail[128]{};
-    const size_t remainder = input.size() % 64;
-    std::copy_n(bytes + whole_blocks * 64, remainder, tail);
+    const size_t remainder = size % 64;
+    if (remainder != 0) std::copy_n(bytes + whole_blocks * 64, remainder, tail);
     tail[remainder] = 0x80;
     const size_t padded_size = remainder < 56 ? 64 : 128;
-    const uint64_t bit_count = uint64_t(input.size()) * 8;
+    const uint64_t bit_count = uint64_t(size) * 8;
     for (int i = 0; i < 8; ++i)
         tail[padded_size - 1 - i] = uint8_t(bit_count >> (i * 8));
     compress(tail);
@@ -184,6 +184,7 @@ inline std::string sha256(const std::string& input) {
             hex[word * 8 + nibble] = digits[(state[word] >> (28 - nibble * 4)) & 0xf];
     return hex;
 }
+inline std::string sha256(const std::string& input) { return sha256(input.data(), input.size()); }
 inline std::string hash(const J&j){return sha256(dump(j));}
 inline bool valid_hash(const std::string&s){return s.size()==64&&s!=std::string(64,'0')&&std::all_of(s.begin(),s.end(),[](char c){return(c>='0'&&c<='9')||(c>='a'&&c<='f');});}
 inline void keys(const J&j,std::initializer_list<const char*> allowed){for(auto&[k,v]:j.obj()){bool ok=false;for(auto*a:allowed)if(k==a)ok=true;require(ok,4,"unknown_field:"+k);}}
