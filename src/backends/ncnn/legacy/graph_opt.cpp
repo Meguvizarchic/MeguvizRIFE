@@ -220,10 +220,17 @@ void parseWeightStream(std::vector<Node>& nodes, const std::uint8_t* rawWeights,
         if (n.type == "Input" || n.type == "Split" || n.type == "Concat" || n.type == "Crop" ||
             n.type == "BinaryOp" || n.type == "UnaryOp" || n.type == "Eltwise" || n.type == "ReLU" ||
             n.type == "Sigmoid" || n.type == "Interp" || n.type == "PixelShuffle" || n.type == "Pooling" ||
-            n.type == "Padding" || n.type == "Reshape" || n.type == "Permute" || n.type == "Flatten" ||
+            n.type == "Reshape" || n.type == "Permute" || n.type == "Flatten" ||
             n.type == "Slice" || n.type == "Softmax" || n.type == "Cast" || n.type == "Packing" ||
             n.type == "Noop" || n.type == "rife.Warp" || n.type == "rife.AddLeaky") {
             n.binSize = 0;
+            continue;
+        }
+        if (n.type == "Padding") {
+            const int perCh = n.paramInt(6, 0);
+            if (perCh < 0) throw std::runtime_error("padding_shape");
+            if (perCh > 0) consumeRawFp32Blob(rawWeightsSize, offset, std::size_t(perCh));
+            n.binSize = offset - n.binOffset;
             continue;
         }
         if (n.type == "MemoryData") {
@@ -303,6 +310,18 @@ GraphMaps buildMaps(const std::vector<Node>& nodes) {
     return maps;
 }
 
+void verifyTopologicalOrder(const std::vector<Node>& nodes, const GraphMaps& maps) {
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i].dropped) continue;
+        for (const auto& inp : nodes[i].inputs) {
+            const auto it = maps.producer.find(inp);
+            if (it != maps.producer.end() && it->second >= i) {
+                throw std::runtime_error("graph_topology");
+            }
+        }
+    }
+}
+
 void aliasBlob(std::vector<Node>& nodes, const std::string& oldBlob, const std::string& newBlob) {
     for (auto& n : nodes) {
         if (n.dropped) continue;
@@ -355,6 +374,7 @@ void cleanupSplits(std::vector<Node>& nodes, const std::set<std::string>& protec
 
 void ensureLightModeSplits(std::vector<Node>& nodes, const std::set<std::string>& protectedBlobs, std::size_t& insertedSplits) {
     const auto maps = buildMaps(nodes);
+    verifyTopologicalOrder(nodes, maps);
     std::set<std::string> usedBlobNames;
     std::set<std::string> usedLayerNames;
     for (const auto& n : nodes) {
@@ -742,6 +762,7 @@ GraphOptResult optimizeGraph(const std::string& rawParam,
     // Pass 4: FOLD_CONV_BETA (fold 1x1xC MemoryData beta into preceding activationless Convolution).
     if (config.foldConvBeta) {
         auto maps = buildMaps(nodes);
+        verifyTopologicalOrder(nodes, maps);
         for (std::size_t i = 0; i < nodes.size(); ++i) {
             auto& mul = nodes[i];
             if (mul.dropped || mul.type != "BinaryOp" || mul.inputs.size() != 2 || mul.outputs.size() != 1) continue;
@@ -866,21 +887,34 @@ GraphOptResult optimizeGraph(const std::string& rawParam,
             }
             return nullptr;
         };
+        auto staticChannels = [&](const Node* node) -> int {
+            if (!node) return -1;
+            if (node->type == "Input" && node->outputs.size() == 1) {
+                if (node->outputs[0] == "in2") return 1;
+                if (node->outputs[0] == "in0" || node->outputs[0] == "in1") return 3;
+            }
+            int cs = 0, ce = 0;
+            if (parseChannelCrop(*node, cs, ce) && ce > cs) return ce - cs;
+            if (node->type == "Convolution" || node->type == "Deconvolution" ||
+                node->type == "ConvolutionDepthWise" || node->type == "DeconvolutionDepthWise") {
+                const int outCh = node->paramInt(0, 0);
+                if (outCh > 0) return outCh;
+            }
+            return -1;
+        };
         auto isBroadcastOperand = [&](const std::string& blob, const std::string& otherBlob) -> bool {
             const Node* src = resolveSource(blob);
             if (!src) return false;
             if (src->type == "MemoryData") return true;
             if (src->type == "Input" && src->outputs.size() == 1 && src->outputs[0] == "in2") return true;
-            int cs = 0, ce = 0;
-            if (parseChannelCrop(*src, cs, ce) && (ce - cs) == 1) {
-                const Node* other = resolveSource(otherBlob);
-                if (other) {
-                    int os = 0, oe = 0;
-                    if (parseChannelCrop(*other, os, oe) && (oe - os) == 1) return false;
-                    if (other->type == "Input" && other->outputs.size() == 1 && other->outputs[0] == "in2") return false;
-                    return true;
-                }
+            const int srcCh = staticChannels(src);
+            const Node* other = resolveSource(otherBlob);
+            const int otherCh = staticChannels(other);
+            if (srcCh == 1) {
+                if (otherCh == 1) return false;
+                if (other != nullptr) return true;
             }
+            if (srcCh > 0 && otherCh > 0 && srcCh != otherCh) return true;
             return false;
         };
         for (std::size_t i = 0; i < nodes.size(); ++i) {

@@ -70,8 +70,9 @@ inline J load(const std::filesystem::path&p){return Parser(read(p,16*1024*1024))
 // allow a race, and following an existing hardlink would destroy its target.
 class ExclusiveFile {
  int fd_=-1;
+ std::filesystem::path path_;
  public:
- explicit ExclusiveFile(const std::filesystem::path&p){
+ explicit ExclusiveFile(const std::filesystem::path&p):path_(p){
   require(!p.empty(),9,"file_empty_path");
   if(!p.parent_path().empty())std::filesystem::create_directories(p.parent_path());
 #ifdef _WIN32
@@ -96,7 +97,9 @@ class ExclusiveFile {
 #else
   const auto n=::write(fd_,s.data()+offset,amount);
 #endif
-  if(n<0&&errno==EINTR)continue;require(n>0,9,"file_write");offset+=size_t(n);
+  if(n<0&&errno==EINTR)continue;
+  require(n>0,9,"file_write");
+  offset+=size_t(n);
  }}
  void close(){require(fd_>=0,9,"file_already_closed");
 #ifdef _WIN32
@@ -106,8 +109,24 @@ class ExclusiveFile {
 #endif
   fd_=-1;require(result==0,9,"file_close");
  }
+ void abort_and_remove() noexcept {
+  if(fd_>=0){
+#ifdef _WIN32
+   _close(fd_);
+#else
+   ::close(fd_);
+#endif
+   fd_=-1;
+  }
+  std::error_code ec;
+  if(!path_.empty())std::filesystem::remove(path_,ec);
+ }
 };
-inline void write(const std::filesystem::path&p,const std::string&s){ExclusiveFile f(p);f.append(s);f.close();}
+inline void write(const std::filesystem::path&p,const std::string&s){
+ ExclusiveFile f(p);
+ try{f.append(s);f.close();}
+ catch(...){f.abort_and_remove();throw;}
+}
 class Sha256 {
     uint32_t state_[8] = {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
@@ -215,5 +234,22 @@ inline std::string sha256(const std::string& input) { return sha256(input.data()
 inline std::string hash(const J&j){return sha256(dump(j));}
 inline bool valid_hash(const std::string&s){return s.size()==64&&s!=std::string(64,'0')&&std::all_of(s.begin(),s.end(),[](char c){return(c>='0'&&c<='9')||(c>='a'&&c<='f');});}
 inline void keys(const J&j,std::initializer_list<const char*> allowed){for(auto&[k,v]:j.obj()){bool ok=false;for(auto*a:allowed)if(k==a)ok=true;require(ok,4,"unknown_field:"+k);}}
-inline std::filesystem::path within(const std::filesystem::path&root,const std::string&rel){require(!rel.empty()&&rel.find('\0')==std::string::npos&&rel.find(':')==std::string::npos&&rel.find('\\')==std::string::npos,4,"path_relative_required");std::filesystem::path p=std::filesystem::u8path(rel);require(!p.is_absolute()&&!p.has_root_path(),4,"path_relative_required");for(const auto&part:p)require(part!=".."&&part!=".",4,"path_traversal");auto base=std::filesystem::weakly_canonical(root);auto target=std::filesystem::weakly_canonical(base/p);auto bi=base.begin(),ti=target.begin();for(;bi!=base.end();++bi,++ti)require(ti!=target.end()&&*bi==*ti,4,"path_escape");return target;}
+inline std::filesystem::path within(const std::filesystem::path&root,const std::string&rel){
+ require(!rel.empty()&&rel.find('\0')==std::string::npos&&rel.find(':')==std::string::npos&&rel.find('\\')==std::string::npos&&rel.back()!='/'&&rel.front()!='/' ,4,"path_relative_required");
+ std::filesystem::path p=std::filesystem::u8path(rel);
+ require(!p.is_absolute()&&!p.has_root_path(),4,"path_relative_required");
+ for(const auto&part:p)require(!part.empty()&&part!=".."&&part!=".",4,"path_traversal");
+ std::error_code ec;
+ auto absRoot=std::filesystem::absolute(root,ec);require(!ec,4,"path_escape");
+ auto base=std::filesystem::weakly_canonical(absRoot,ec);require(!ec,4,"path_escape");
+ base=base.lexically_normal();
+ while(base!=base.root_path()&&base.filename().empty())base=base.parent_path();
+ auto target=std::filesystem::weakly_canonical(base/p,ec);require(!ec,4,"path_escape");
+ target=target.lexically_normal();
+ while(target!=target.root_path()&&target.filename().empty())target=target.parent_path();
+ auto bi=base.begin(),ti=target.begin();
+ for(;bi!=base.end();++bi,++ti)require(ti!=target.end()&&*bi==*ti,4,"path_escape");
+ require(ti!=target.end(),4,"path_escape");
+ return target;
+}
 }

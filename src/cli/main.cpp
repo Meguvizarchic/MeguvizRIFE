@@ -46,7 +46,10 @@ bool path_component_equal(const fs::path& a,const fs::path& b) {
 }
 fs::path normalized(const fs::path& path) {
     std::error_code ec;const auto absolute=fs::absolute(path,ec);require(!ec,9,"output_path_resolution_failed");
-    const auto result=fs::weakly_canonical(absolute,ec);require(!ec,9,"output_path_resolution_failed");return result.lexically_normal();
+    auto result=fs::weakly_canonical(absolute,ec);require(!ec,9,"output_path_resolution_failed");
+    result=result.lexically_normal();
+    while(result!=result.root_path()&&result.filename().empty())result=result.parent_path();
+    return result;
 }
 bool contains_path(const fs::path& parent,const fs::path& candidate) {
     const auto root=normalized(parent),target=normalized(candidate);auto a=root.begin(),b=target.begin();

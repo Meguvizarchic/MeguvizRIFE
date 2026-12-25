@@ -166,9 +166,9 @@ ncnn::Mat inputTensor(ImageView image, int paddedWidth, int paddedHeight) {
 // 低分辨率光流（scale = 2 或 4）：GPU 下采样输入，flownet 只在 1/scale 分辨率上估计光流与融合遮罩，
 // 再把光流（数值 ×scale）与遮罩上采样到全分辨率，用全分辨率原帧做 Warp 与融合。
 // 末段与 flownet.param 的 warp_6/warp_7/mul_76/mul_77/add_78 同构：blob 327 为 4 通道光流，332 为遮罩。
+#if NCNN_VULKAN
 // 运动置信度分块：与 frame_fused*.comp 的 GUARD_TILES_X/Y 一致。
 constexpr int GuardTilesX = 16, GuardTilesY = 9, GuardTiles = GuardTilesX * GuardTilesY;
-#if NCNN_VULKAN
 struct GuardSampleCounts {
     int width = 0, height = 0;
     int64_t total = 0;
@@ -191,14 +191,12 @@ struct GuardSampleCounts {
         }
     }
 };
-#endif
 // 分块不可靠像素千分比：达到前者直接换成最近原帧；达到后者且与已换分块相邻时一并替换。
 constexpr int TilePatchPermille = 300, TileNeighbourPermille = 50;
 
 // 静止分块：抽样平均每通道绝对差不超过此值（0..255）。
 constexpr double StaticTileDiff = 3.0;
 
-#if NCNN_VULKAN
 // 单遍抽样（约 320×180 网格）同时计算通道均值偏移/增益、16×9 分块运动与 16 级直方图距离；
 // 数学公式与原 sampleMeans/tileMotion/histogramDistancePermille 逐位一致，并移出 GPU 设备锁。
 struct RgbMotionStats {
@@ -246,10 +244,10 @@ void computeRgbMotionStats(const ImageView& a, const ImageView& b, RgbMotionStat
     for (const auto v : bins) l1 += v < 0 ? -v : v;
     out.histogramPermille = samples ? static_cast<int>(l1 * 1000 / (6 * samples)) : 0;
 }
-#endif
 
 // adaptiveFlow：像素数超过此值的帧用 1/8 光流（1080p 及以下保持 1/4）。
 constexpr std::int64_t AdaptiveFlowPixels = 1920LL * 1080LL;
+#endif
 
 std::string formatClassicDouble(double value) {
     std::ostringstream ss;
@@ -1110,7 +1108,9 @@ Status Engine::loadOwned(ModelView model) noexcept {
         J executionGraphs=J::O{{"main",J()},{"downscale",J()},{"upscale",J()},
             {"downscale_6",J()},{"upscale_6",J()},{"downscale_8",J()},{"upscale_8",J()}};
         auto graph=[&](const char* name,int scale,const ncnn::Net* net,bool down) {
-            if(!net)return;auto requested=impl_->requestedNetworkOptions;if(down)requested.use_fp16_arithmetic=false;
+            if(!net)return;
+            auto requested=impl_->requestedNetworkOptions;
+            if(down)requested.use_fp16_arithmetic=false;
             const J effective=graphOptions(net->opt);
             graphs.push_back(J::O{{"name",name},{"flow_scale",scale},{"requested_options",graphOptions(requested)},
                 {"effective_options",effective},{"effective_options_hash",mgr_detail::sha256(mgr_detail::dump(effective))},
