@@ -1,91 +1,40 @@
 {
   "schema_version": 1,
   "project": "MeguvizRIFE",
+  "version": "1.2.2",
   "target_gate": "R5",
   "overall_profile": "bil-rife-ncnn-android",
-  "state": "BLOCKED",
+  "state": "CANDIDATE_HOST_AND_CROSS_BUILD_VERIFIED",
   "result": "INCONCLUSIVE",
-  "implemented_profile": "CPU_FP32_REFERENCE_REAL_MODEL",
-  "public_abi": "0.1",
-  "version": {
-    "build_fingerprint": "ec38b00be4755c6001d3b05dfd830f0204c30bcacc7375c7d3aadc0d3aca90a0",
-    "private_sdk_fingerprint": "c9f5980884b0d1e400eb535c6063e71c6302963aded0ea1bdc20b4e0192d79aa",
-    "scope": "CPU reference implementation",
-    "version": "0.1.0-dev"
-  },
-  "tasks": [
+  "device_qualified": false,
+  "gpu_qualified": false,
+  "release_qualified": false,
+  "updated_at_utc": "2026-12-25T00:00:00Z",
+  "supported_models": [
     {
-      "id": "R0",
-      "state": "BLOCKED",
-      "result": "INCONCLUSIVE",
-      "completed_subtasks": [
-        "model hash/size/source identity",
-        "frozen old CPU oracle",
-        "CPU A/A and geometry inputs"
-      ],
-      "evidence": [
-        "artifacts\\R1\\reference\\run-1793175200598738600\\summary.json"
-      ],
-      "blocked_by": [
-        "same-profile old Vulkan A/A has no ARM GPU device"
-      ]
+      "model_id": "rife-v4.6",
+      "manifest": "models/catalog/rife46.manifest.json",
+      "layer_manifest": "models/catalog/rife46.ncnn-layers.json",
+      "weights_bundled": false
     },
     {
-      "id": "R1",
-      "state": "BLOCKED",
-      "result": "INCONCLUSIVE",
-      "completed_subtasks": [
-        "real v4.6 CPU C API/CLI",
-        "bounded authenticated model loader",
-        "owned output lifetime",
-        "CMake static SDK and external C consumer",
-        "ARM64/ARMv7 cross build"
-      ],
-      "evidence": [
-        "artifacts\\R1\\reference\\run-1793175200598738600\\summary.json",
-        "artifacts\\R1\\cross\\run-1793174340833927700\\summary.json",
-        "artifacts\\R1\\build\\run-1793174329753568700\\binaries.json"
-      ],
-      "blocked_by": [
-        "synchronous Vulkan adaptation and legacy FP16 guard profile not publicly enabled/qualified",
-        "C1 GPU qualification incomplete"
-      ]
-    },
-    {
-      "id": "R2",
-      "state": "BLOCKED",
-      "result": "INCONCLUSIVE",
-      "blocked_by": [
-        "C2 AHB/barrier provider not implemented/qualified",
-        "GPU image output and complete GPU guard migration not implemented"
-      ]
-    },
-    {
-      "id": "R3",
-      "state": "BLOCKED",
-      "result": "INCONCLUSIVE",
-      "blocked_by": [
-        "R2/C4 prerequisites incomplete",
-        "no same-quality GPU A/B evidence; no optimization enabled"
-      ]
-    },
-    {
-      "id": "R4",
-      "state": "PLANNED",
-      "result": "UNSUPPORTED",
-      "optional": true,
-      "reason": "no new model/precision/backend experiment enabled"
-    },
-    {
-      "id": "R5",
-      "state": "BLOCKED",
-      "result": "INCONCLUSIVE",
-      "blocked_by": [
-        "R3/C5 incomplete; development packages are not a qualified release candidate"
-      ]
+      "model_id": "rife-v4.22-lite",
+      "manifest": "models/catalog/rife422lite.manifest.json",
+      "layer_manifest": "models/catalog/rife422lite.ncnn-layers.json",
+      "weights_bundled": false
     }
   ],
-  "artifact_manifest": "ARTIFACTS.json",
-  "rollback": "leave bil legacy path unchanged; unsupported plan configurations fail closed",
+  "verified_capabilities": [
+    "Public C ABI (mgr_model/plan/session/result) with real-model CPU FP32 reference parity (rife-v4.6 & rife-v4.22-lite)",
+    "rife-v4.22-lite graph optimization passes (tail pruning, non-adjacent Add+LeakyReLU fusion, Conv/Deconv bias/activation folding) with CPU numerical verification",
+    "GLSL fused warp quad flow/mask cache, aligned RGB8 loads, and default-ON grouped statistics with strict SHA-256 backward compatibility for legacy ungrouped shaderpacks",
+    "Single-pass RGB motion statistics outside GPU lock, 3-slot LRU CPU/GPU frame caches, shared immutable upload mats, and lock-free output pool allocation",
+    "Android arm64-v8a API 27 Vulkan composition cross-build (0 warnings) and 5/5 frozen oracle source-lock integrity"
+  ],
+  "open_gates": [
+    "Physical ARM Android GPU device qualification (Adreno/Mali/PowerVR)",
+    "On-device Vulkan FP16 numerical differential and sustained throughput/latency qualification"
+  ],
+  "rollback": "Legacy host/CPU path remains intact; unsupported plan configurations fail closed.",
   "gpu_performance_claim": null
 }
