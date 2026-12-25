@@ -36,7 +36,7 @@ mgr_query_capabilities(domain, &caps);
 
 - **旧版写法**：按文件路径随手加载任意 param/bin；尺寸变化或切换 flow 倍率时直接修改运行中对象的成员变量。
 - **MeguvizRIFE 写法**：
-  1. `MgrModel` 负责校验与托管冻结的 `rife-v4.6` 清单、双 SHA256 与 SDK 指纹；创建完成后即可释放调用方持有的文件缓冲。
+  1. `MgrModel` 负责校验与托管冻结的 `rife-v4.6` / `rife-v4.22-lite` 清单、双 SHA256 与 SDK 指纹；创建完成后即可释放调用方持有的文件缓冲。
   2. `MgrPlan` 是不可变配置单位：分辨率变化须开启 `MGR_EXECUTION_DYNAMIC_SHAPE` 并设置 `max_pixels`；倍率逐帧切换须开启 `MGR_EXECUTION_ADAPTIVE_FLOW` 且初始 `flow_scale = 4`。一旦更换模型、精度档位或优化标志，创建新的 `MgrPlan` 并排空旧会话后再销毁旧计划。
 
 ```c
@@ -111,9 +111,9 @@ void on_complete(void *ctx, uint64_t request_id, MgcStatus status, MgrResult *ow
 | --- | --- | --- |
 | `MGC_INVALID_ARGUMENT` (`-1`) | 描述符未清零、`reserved` 非零、`alpha` 超出 `[0,1]` 或非有限值、`flow_scale` 非法、在未开启自适应时请求 `6`/`8`、开启动态形状未设 `max_pixels`、或 `mgr_uploads_poll` 的 `wait_ns > 100ms` | 用 `= {0}` 清零并用 `MGC_HEADER_INIT` 初始化；检查 `pd.flow_scale == 4` 时再配合 `ADAPTIVE_FLOW`；确认步长 `row_stride_bytes >= width * bpp` |
 | `MGC_UNSUPPORTED_ABI` (`-2`) | 传入了半截尾部字段、`struct_size` 不匹配、`required_flags` 非零或 `abi_major` 不符 | 使用当前头文件编译并使用 `MGC_HEADER_INIT(Type)` |
-| `MGC_UNSUPPORTED_CAPABILITY` (`-3`) | 在 CPU 档位请求 `RGBA8` / Guard / 非 1 倍 flow / 优化位 / GPU 输出、或关闭观测宏时调用 `mgr_result_observation` | 按 `mgr_query_capabilities` 结果选型；需要观测接口时开启 `-DMGR_ENABLE_JOB_OBSERVATION=ON` 重编 |
+| `MGC_UNSUPPORTED_CAPABILITY` (`-3`) | 在 CPU 档位请求 `RGBA8` / Guard / 非 1 倍 flow / Vulkan 专属优化位（`1`/`2`/`4`）/ GPU 输出、或关闭观测宏时调用 `mgr_result_observation` | 按 `mgr_query_capabilities` 结果选型（CPU 仅允许 `MGR_OPT_FOLD_CONV_BETA \| MGR_OPT_PRUNE_IDENTITY_OPS`）；需要观测接口时开启 `-DMGR_ENABLE_JOB_OBSERVATION=ON` 重编 |
 | `MGC_INCOMPATIBLE_DOMAIN` (`-4`) | 左右输入或 `MgcShaderpack` 与 `MgrModel` 不在同一个 `MgcDomain` 或 `generation` 已更新 | 保证同一渲染会话中从同一 `MgcDomain` 创建资源与模型 |
-| `MGC_MODEL_MISMATCH` (`-5`) | `manifest_utf8`、`flownet.param`、`flownet.bin` 大小或双 SHA256 与冻结清单不匹配 | 使用官方 `models/catalog/rife46.manifest.json` 原文并校验模型文件完整无误 |
+| `MGC_MODEL_MISMATCH` (`-5`) | `manifest_utf8`、`flownet.param`、`flownet.bin` 大小或双 SHA256 与冻结清单不匹配 | 使用官方 `models/catalog/rife46.manifest.json` 或 `rife422lite.manifest.json` 原文并校验模型文件完整无误 |
 | `MGC_ARTIFACT_MISMATCH` (`-6`) | `private_sdk_fingerprint` 或 `MgrShaderBinding` 校验值与当前构建不一致 | 同步重建 Compute 与 RIFE，并使用同一次导出/制包产出的绑定 JSON |
 | `MGC_BUSY` (`-7`) | 存在遗留未完成上传导致无法建计划、或尚有未释放的 `MgrResult` 时关闭 `MgcRuntime` | 调用 `mgr_uploads_poll` 完成上传清理；释放所有 `MgrResult` 与会话后再关闭运行时 |
 | `MGC_BACKPRESSURE` (`-8`) | 有界输出池（默认 4 槽）已满，通常是消费者持有 `MgrResult` 过久 | 在回调读取完毕后尽快 `mgr_result_release`，或适当调大 `output_pool_capacity`（上限 16） |
