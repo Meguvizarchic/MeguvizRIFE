@@ -40,11 +40,18 @@ def main():
     parser.add_argument("--catalog", required=True, type=Path)
     parser.add_argument("--tool", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--kernels", default="5,6,7,8,9")
+    parser.add_argument("--kernels", default=None,
+                        help="Comma-separated kernel IDs, 'active' for all captured variants, or omitted for active GPU kernels in 5..9")
     args = parser.parse_args()
     capture = read(args.catalog)
     require(capture["schema_version"] == 1 and not capture["device_qualified"], "capture_schema_or_qualification")
-    kernels = {int(value) for value in args.kernels.split(",")}
+    active = {entry["kernel"] for entry in capture["variants"]}
+    if args.kernels is None:
+        kernels = {5, 6, 7, 8, 9} & active
+    elif args.kernels.strip().lower() == "active":
+        kernels = set(active)
+    else:
+        kernels = {int(value) for value in args.kernels.split(",")}
     require(kernels and kernels <= set(range(1, 10)), "kernel_selection")
     require(not args.out.exists() or (args.out.is_dir() and not any(args.out.iterdir())), "immutable_output_exists")
     args.out.mkdir(parents=True, exist_ok=True)

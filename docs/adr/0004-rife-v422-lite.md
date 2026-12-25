@@ -20,7 +20,7 @@ Accepted (implementation verified on Linux host CPU, offline `mgst` SPIR-V verif
 ## Decisions
 
 ### 1. Explicit Multi-Model Catalog (ADR-0001 Compliant)
-- Add `models/catalog/rife422lite.manifest.json` and `models/catalog/rife422lite.ncnn-layers.json` (28 layers: strict superset of `rife46.ncnn-layers.json` adding `memorydata`).
+- Add `models/catalog/rife422lite.manifest.json` and `models/catalog/rife422lite.ncnn-layers.json` (19 layers: strict superset of the 18-layer `rife46.ncnn-layers.json` adding `memorydata`, with 9 unused layers pruned in Phase 2).
 - Never bundle model weights (`flownet.param`, `flownet.bin`) in any repository, SDK, or APK.
 - `rife-v4.6` remains registered under its exact original manifest, blob names (`327`/`332`), and frozen CPU reference `effective_options_hash`.
 - Non-`rife-v4.6` models (and non-zero `optimization_flags`) include model and optimization identity in `effective_options_hash` so distinct models or graph rewrites never collide.
