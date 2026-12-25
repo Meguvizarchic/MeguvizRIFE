@@ -921,7 +921,7 @@ int testHardeningUnitContracts() {
         }
     }
 
-    // P1-5: within() must reject embedded NUL and root-prefixed paths.
+    // P1-5 / R2 P2-3: within() edge cases (NUL, trailing slashes, self-symlink, ELOOP, non-existent trailing-slash root).
     bool threwNul = false;
     try {
         std::string nulRel = "a";
@@ -932,6 +932,152 @@ int testHardeningUnitContracts() {
         threwNul = true;
     }
     CHECK(threwNul, "within() must reject embedded NUL");
+
+    {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() / "mgr_r2_within_unit_probe";
+        struct Cleanup {
+            fs::path dir;
+            ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+        } guard{base};
+        std::error_code ec;
+        fs::remove_all(base, ec);
+        fs::create_directories(base / "sub", ec);
+        CHECK(!ec, "within() test dir create failed");
+
+        // Trailing slash on rel must fail with mgr_detail::Error.
+        bool threwRelSlash = false;
+        try { (void)within(base, "sub/"); } catch (const Error&) { threwRelSlash = true; }
+        CHECK(threwRelSlash, "within() must reject trailing slash in rel");
+
+        // Non-existent root with trailing slash must still allow a valid relative child.
+        const fs::path missingRootWithSlash( (base / "missing_root").string() + "/" );
+        const fs::path child = within(missingRootWithSlash, "file.txt");
+        CHECK(child.filename() == "file.txt", "within() must accept valid child under trailing-slash non-existent root");
+
+        // Symlink self-reference (self -> .) and symlink loop (ELOOP) must throw mgr_detail::Error, never escape or uncaught filesystem_error.
+        fs::create_symlink(".", base / "self_link", ec);
+        if (!ec) {
+            bool threwSelf = false;
+            try { (void)within(base, "self_link"); } catch (const Error&) { threwSelf = true; }
+            CHECK(threwSelf, "within() must reject symlink resolving to root itself");
+
+            fs::create_symlink("loop_b", base / "loop_a", ec);
+            fs::create_symlink("loop_a", base / "loop_b", ec);
+            if (!ec) {
+                bool threwLoop = false;
+                try { (void)within(base, "loop_a"); } catch (const Error&) { threwLoop = true; }
+                CHECK(threwLoop, "within() must convert ELOOP into mgr_detail::Error");
+            }
+        }
+    }
+
+    // R2 P1-2: Padding with per_channel_pad_data_size (param 6 > 0) must be parsed accurately in parseWeightStream().
+    {
+        const std::string padConvParam =
+            "7767517\n"
+            "5 6\n"
+            "Input in0 0 1 in0\n"
+            "MemoryData beta 0 1 b0 0=1 1=1 2=2\n"
+            "Padding pad 1 1 in0 p0 0=1 1=1 2=1 3=1 4=0 6=4\n"
+            "Convolution conv 1 1 p0 c0 0=2 1=1 2=1 3=1 4=0 5=1 6=4\n"
+            "BinaryOp mul 2 1 c0 b0 out0 0=2\n";
+        std::vector<std::uint8_t> padWeights;
+        appendF32(padWeights, 2.0f); appendF32(padWeights, -3.0f); // MemoryData beta (2)
+        const float padVals[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+        for (float v : padVals) appendF32(padWeights, v);          // Padding per_channel_pad_data (4)
+        appendU32(padWeights, 0x00000000u);                        // Conv raw FP32 tag
+        for (float w : {0.5f, 1.0f, -0.5f, 2.0f}) appendF32(padWeights, w);
+        appendF32(padWeights, 0.25f); appendF32(padWeights, -0.5f);
+
+        legacy::GraphOptConfig betaCfg;
+        betaCfg.foldConvBeta = true;
+        auto padRes = legacy::optimizeGraph(padConvParam, padWeights.data(), padWeights.size(), betaCfg);
+        CHECK(padRes.weightsRewritten && padRes.stats.foldedBetaBlocks == 1,
+              "Padding(6=4) + Conv beta folding must succeed");
+        // Output weights must start with Padding's 4 intact floats (16 bytes), followed by Conv's FP32 tag + 4 folded weights + 2 folded biases.
+        CHECK(padRes.weights.size() == 16u + 4u + 16u + 8u, "Padding(6=4) rewritten weight byte size mismatch");
+        for (int i = 0; i < 4; ++i) {
+            float got = 0.f;
+            std::memcpy(&got, padRes.weights.data() + std::size_t(i) * 4u, 4u);
+            CHECK(got == padVals[i], "Padding per-channel weights must be preserved verbatim");
+        }
+        float foldedW0 = 0.f;
+        std::memcpy(&foldedW0, padRes.weights.data() + 16u + 4u, 4u);
+        CHECK(std::fabs(foldedW0 - 1.0f) < 1e-6f, "Conv weight after Padding(6=4) must fold accurately");
+
+        // Negative per_channel_pad_data_size must fail closed.
+        const std::string badPadParam =
+            "7767517\n"
+            "2 2\n"
+            "Input in0 0 1 in0\n"
+            "Padding pad 1 1 in0 out0 0=1 1=1 2=1 3=1 4=0 6=-1\n";
+        bool threwPad = false;
+        try {
+            (void)legacy::optimizeGraph(badPadParam, padWeights.data(), padWeights.size(), betaCfg);
+        } catch (const std::runtime_error&) {
+            threwPad = true;
+        }
+        CHECK(threwPad, "negative Padding param 6 must fail closed");
+    }
+
+    // R2 P2-5a: 1-channel Convolution + multi-channel Convolution Add+LeakyReLU must NOT fuse.
+    {
+        const std::string conv1ChBroadcast =
+            "7767517\n"
+            "5 6\n"
+            "Input in0 0 1 in0\n"
+            "Convolution c4 1 1 in0 a 0=4 1=1 2=1 3=1 4=0 5=0 6=12\n"
+            "Convolution c1 1 1 in0 b 0=1 1=1 2=1 3=1 4=0 5=0 6=3\n"
+            "BinaryOp add_bc 2 1 a b s 0=0\n"
+            "ReLU act_bc 1 1 s out0 0=0.2\n";
+        legacy::GraphOptConfig fuseCfg;
+        fuseCfg.fuseAddLeaky = true;
+        auto res = legacy::optimizeGraph(conv1ChBroadcast, nullptr, 0, fuseCfg);
+        CHECK(res.stats.fusedAddLeakyBlocks == 0, "1-ch Convolution + 4-ch Convolution Add+LeakyReLU must not fuse");
+    }
+
+    // R2 P2-5b: Non-topological .param inputs must fail closed before rewriting in foldConvBeta / ensureLightModeSplits.
+    {
+        std::vector<std::uint8_t> nonTopoW;
+        for (int i = 0; i < 4; ++i) appendF32(nonTopoW, 1.5f);
+        appendU32(nonTopoW, 0x00000000u);
+        for (int i = 0; i < 8; ++i) appendF32(nonTopoW, 0.5f);
+        for (int i = 0; i < 4; ++i) appendF32(nonTopoW, 0.1f);
+        const std::string nonTopoBeta =
+            "7767517\n"
+            "4 5\n"
+            "Input in0 0 1 in0\n"
+            "MemoryData beta 0 1 b0 0=1 1=1 2=4\n"
+            "BinaryOp mul 2 1 c0 b0 out0 0=2\n"
+            "Convolution conv 1 1 in0 c0 0=4 1=1 2=1 3=1 4=0 5=1 6=8\n";
+        legacy::GraphOptConfig betaCfg;
+        betaCfg.foldConvBeta = true;
+        bool threwTopoBeta = false;
+        try {
+            (void)legacy::optimizeGraph(nonTopoBeta, nonTopoW.data(), nonTopoW.size(), betaCfg);
+        } catch (const std::runtime_error&) {
+            threwTopoBeta = true;
+        }
+        CHECK(threwTopoBeta, "non-topological foldConvBeta must fail closed");
+
+        const std::string nonTopoSplit =
+            "7767517\n"
+            "4 5\n"
+            "BinaryOp b1 2 1 x x y 0=0\n"
+            "Input in0 0 1 in0\n"
+            "Interp id 1 1 in0 x 0=2\n"
+            "Noop n 1 1 y out0\n";
+        legacy::GraphOptConfig idCfg;
+        idCfg.pruneIdentityOps = true;
+        bool threwTopoSplit = false;
+        try {
+            (void)legacy::optimizeGraph(nonTopoSplit, nullptr, 0, idCfg);
+        } catch (const std::runtime_error&) {
+            threwTopoSplit = true;
+        }
+        CHECK(threwTopoSplit, "non-topological ensureLightModeSplits must fail closed");
+    }
     return 0;
 }
 

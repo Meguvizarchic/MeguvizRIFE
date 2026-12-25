@@ -359,7 +359,8 @@ MgcStatus reserve_output(MgrPlan& plan,const MgrRequest& request,MgcLease** out,
         for(auto& slot:output_pool) {
             if(slot->allocating||!slot->resource||slot->key==key)continue;
             MgcLease* probe=nullptr;status=writing(*slot,&probe);
-            if(status==MGC_BUSY)continue;if(status!=MGC_SUCCESS)return status;
+            if(status==MGC_BUSY)continue;
+            if(status!=MGC_SUCCESS)return status;
             // Old shape may be retired only after exclusive write acquisition.
             // Detach under output_mutex and release after unlocking so GPU
             // destruction never takes Compute's execution_slot under output_mutex.
@@ -592,13 +593,16 @@ MgrPlan::~MgrPlan() {
 #if MGR_SHARED_PLAN_ENABLED
     shared_ahb_output_pool.clear();
 #endif
-    for(auto& slot:bridge_inputs)slot.clear();bridge_output.clear();bridge_download.release();
+    for(auto& slot:bridge_inputs)slot.clear();
+    bridge_output.clear();
+    bridge_download.release();
     mgc_shaderpack_release(shaderpack);
     mgr_model_release(model);
 }
 extern "C" {
 MgcStatus mgr_model_create(MgcDomain* domain, const MgrModelDesc* d, MgrModel** out) {
-    if (!out) return MGC_INVALID_ARGUMENT; *out = nullptr;
+    if (!out) return MGC_INVALID_ARGUMENT;
+    *out = nullptr;
     MgrModelDesc copied{};
     const auto abi = read_desc(d, offsetof(MgrModelDesc, required_flags) + sizeof(uint32_t), copied);
     if (abi != MGC_SUCCESS) return abi;
@@ -670,7 +674,8 @@ MgcStatus mgr_query_capabilities(MgcDomain* domain, MgrCapabilities* caps) {
     std::memcpy(caps,&value,std::min<size_t>(size,sizeof(value))); return MGC_SUCCESS;
 }
 MgcStatus mgr_plan_create(MgrModel* model, const MgrPlanDesc* d, MgrPlan** out) {
-    if (!out) return MGC_INVALID_ARGUMENT; *out = nullptr;
+    if (!out) return MGC_INVALID_ARGUMENT;
+    *out = nullptr;
     MgrPlanDesc copied{};
     const auto abi = read_desc(d, offsetof(MgrPlanDesc, required_flags) + sizeof(uint32_t), copied);
     if (abi != MGC_SUCCESS) return abi;
@@ -827,19 +832,22 @@ MgcStatus mgr_plan_describe(MgrPlan* plan, MgrPlanInfo* info) {
     std::memcpy(info,&value,std::min<size_t>(size,sizeof(value)));return MGC_SUCCESS;
 }
 MgcStatus mgr_plan_shader_catalog(MgrPlan* plan,const char** text,uint64_t* size) {
-    if(!plan||!text||!size)return MGC_INVALID_ARGUMENT;*text=nullptr;*size=0;
+    if(!plan||!text||!size)return MGC_INVALID_ARGUMENT;
+    *text=nullptr;*size=0;
     const auto& catalog=plan->engine->shaderCatalog();if(catalog.empty())return MGC_UNSUPPORTED_CAPABILITY;
     *text=catalog.data();*size=catalog.size();return MGC_SUCCESS;
 }
 MgcStatus mgr_plan_execution_info(MgrPlan* plan,const char** text,uint64_t* size) {
-    if(!plan||!text||!size)return MGC_INVALID_ARGUMENT;*text=nullptr;*size=0;
+    if(!plan||!text||!size)return MGC_INVALID_ARGUMENT;
+    *text=nullptr;*size=0;
     const auto& info=plan->engine->executionInfo();if(info.empty())return MGC_UNSUPPORTED_CAPABILITY;
     *text=info.data();*size=info.size();return MGC_SUCCESS;
 }
 void mgr_plan_retain(MgrPlan* p) { if (p) p->refs.fetch_add(1); }
 void mgr_plan_release(MgrPlan* p) { if (p && p->refs.fetch_sub(1) == 1) delete p; }
 MgcStatus mgr_session_create(MgrPlan* plan, const MgcSessionDesc* d, MgrSession** out) {
-    if (!out) return MGC_INVALID_ARGUMENT; *out = nullptr;
+    if (!out) return MGC_INVALID_ARGUMENT;
+    *out = nullptr;
     if (!plan) return MGC_INVALID_ARGUMENT;
     MgcSessionDesc copied{};
     const auto abi = read_desc(d, offsetof(MgcSessionDesc, required_flags) + sizeof(uint32_t), copied);
@@ -862,7 +870,8 @@ MgcStatus mgr_session_close(MgrSession* s) {
 }
 static MgcStatus mgr_submit_impl(MgrSession* s, const MgrRequest* d, MgrCompletionFn completion, void* context,
                      MgcContextFn retain_context, MgcContextFn release_context, MgcTicket** ticket, bool private_ahb) {
-    if (!ticket) return MGC_INVALID_ARGUMENT; *ticket = nullptr;
+    if (!ticket) return MGC_INVALID_ARGUMENT;
+    *ticket = nullptr;
     if (!s) return MGC_INVALID_ARGUMENT;
     MgrRequest copied{};
     auto abi = read_desc(d, offsetof(MgrRequest, required_flags) + sizeof(uint32_t), copied);

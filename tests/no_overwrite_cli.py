@@ -80,6 +80,15 @@ assert not new_raw.exists()
 shaderdir=out/"shader-output"
 run("report_inside_shader_output",["export-shader-requests","--run-spec",save_spec("shader-spec",dict(base,shader_request_output_directory=str(shaderdir))),"--report",shaderdir/"catalog.json"],4)
 assert not shaderdir.exists()
+shaderdir_slash=out/"shader-output-slash"
+proc=run("report_inside_shader_output_trailing_slash",["export-shader-requests","--run-spec",save_spec("shader-slash-spec",dict(base,shader_request_output_directory=str(shaderdir_slash)+"/")),"--report",shaderdir_slash/"catalog.json"],4)
+assert json.loads(proc.stderr)["cause"]=="report_inside_shader_output" and not shaderdir_slash.exists()
+target_slash=out/"shared-new-slash.out"
+proc=run("report_equals_output_trailing_slash",["interpolate","--run-spec",save_spec("same-target-slash",dict(base,output=str(target_slash)+"/")),"--report",target_slash],4)
+assert json.loads(proc.stderr)["cause"]=="report_equals_output" and not target_slash.exists()
+raw_slash=out/"new-shared-events-slash.jsonl"
+proc=run("report_equals_new_raw_trailing_slash",["benchmark","--run-spec",save_spec("new-raw-slash",dict(base,warmup_seconds=30,run_seconds=120,raw_events=str(raw_slash)+"/")),"--report",raw_slash],4)
+assert json.loads(proc.stderr)["cause"]=="benchmark_report_equals_raw_events" and not raw_slash.exists()
 
 try:
     symbolic=out/"dangling-symlink";symbolic.symlink_to(out/"missing-target")

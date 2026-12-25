@@ -9,8 +9,8 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
     if(meguviz::ncnn_domain_is_lost(impl_->options.computeDomain))return {Code::DeviceLost};
     struct Work {
         std::shared_ptr<Impl> owner;Impl* engine=nullptr;
-        int stage=0;bool initialized=false,callbackEntered=false,motionGuard=false;
-        Code recordError=Code::InferenceFailed;
+        int stage=0;bool initialized=false,callbackEntered=false,motionGuard=false,terminalFailed=false;
+        Code recordError=Code::InferenceFailed,terminalError=Code::Ok;
         ImageView left{},right{};MutableImageView output{};
         int64_t leftId=-1,rightId=-1,began=0,prepared=0,inferred=0;
         int scale=1,paddedWidth=0,paddedHeight=0;size_t rowBytes=0;float modelTimestep=0;
@@ -47,6 +47,7 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
         if(w.owner&&w.owner!=impl_)return {Code::IncompatibleDomain};
         if(impl_->activeInference&&impl_->activeInference!=&w)return {Code::Busy};
         w.owner=impl_;w.engine=impl_.get();impl_->activeInference=&w;if(continuation)*continuation=state;
+        if(w.terminalFailed)return {w.terminalError};
         if(w.stage==2)return {};
         if(!w.initialized){
             if(!impl_->loaded.load()||!impl_->network)return {Code::NotLoaded};
@@ -295,10 +296,14 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
             },&w);
             lock.lock();
             if(status!=MGC_SUCCESS){
-                if(!meguviz::ncnn_gpu_scope_deferred()&&!w.callbackEntered)w.stage=0;
-                if(status==MGC_BUSY)return {Code::Busy};
-                if(status==MGC_DEVICE_LOST)return {Code::DeviceLost};
-                return {status==MGC_OUT_OF_MEMORY?Code::AllocationFailed:w.recordError};
+                const Code err=status==MGC_BUSY?Code::Busy:
+                    status==MGC_DEVICE_LOST?Code::DeviceLost:
+                    status==MGC_OUT_OF_MEMORY?Code::AllocationFailed:w.recordError;
+                if(!meguviz::ncnn_gpu_scope_deferred()){
+                    if(!w.callbackEntered)w.stage=0;
+                    else {w.terminalFailed=true;w.terminalError=err;}
+                }
+                return {err};
             }
         }
         if(!w.commandPath){
