@@ -196,6 +196,7 @@ constexpr int TilePatchPermille = 300, TileNeighbourPermille = 50;
 // 静止分块：抽样平均每通道绝对差不超过此值（0..255）。
 constexpr double StaticTileDiff = 3.0;
 
+#if NCNN_VULKAN
 // 每个 16×9 分块在两帧间的抽样平均通道绝对差（约 320×180 网格）。
 void tileMotion(const ImageView& a, const ImageView& b, std::array<double, GuardTiles>& out) {
     const int stepX = std::max(1, a.width / 320), stepY = std::max(1, a.height / 180);
@@ -245,6 +246,7 @@ void sampleMeans(const ImageView& image, double out[3]) {
     }
     for (int c = 0; c < 3; ++c) out[c] = count ? static_cast<double>(sum[c]) / count : 0.0;
 }
+#endif
 
 // adaptiveFlow：像素数超过此值的帧用 1/8 光流（1080p 及以下保持 1/4）。
 constexpr std::int64_t AdaptiveFlowPixels = 1920LL * 1080LL;
@@ -321,11 +323,9 @@ public:
     bool rawGpuInput = false;
     bool adaptiveFlow = false;
     // 运动置信度保护（融合路径）：逐像素回退到未 warp 的时间加权混合，并统计不可靠像素比例。
-#if defined(MGR_ENABLE_JOB_OBSERVATION)
     std::atomic<bool> motionGuard{true};
+#if defined(MGR_ENABLE_JOB_OBSERVATION)
     JobObservation diagnosticLast{};
-#else
-    bool motionGuard = true;
 #endif
     std::atomic<int> unreliablePermille{0};
     std::atomic<int> patchedTiles{0};
@@ -1019,7 +1019,7 @@ Status Engine::processRgb8(ImageView left, ImageView right, double timestep, Mut
     if(impl_->options.backend==Backend::Vulkan&&!mgr_detail::alpha_endpoint(mgr_detail::classify_alpha(timestep)))
         return processRgb8GpuOwned(left,right,timestep,output,leftId,rightId,flowScale,continuation);
 #else
-    (void)continuation;
+    (void)leftId; (void)rightId; (void)continuation;
 #endif
     try {
         std::unique_lock<std::mutex> guard(impl_->mutex, std::try_to_lock);
@@ -1060,65 +1060,51 @@ Status Engine::processRgb8(ImageView left, ImageView right, double timestep, Mut
                 }
             }
         } else {
+            // Only Backend::Cpu reaches here (Vulkan non-endpoint calls return above),
+            // where configure() enforces flowScale == 1, gpuIo == false, adaptiveFlow == false.
+            const int scale = impl_->flowScale;
+            if (flowScale > 0 && flowScale != scale) return {Code::InvalidArgument};
             const bool packedOutput = output.strideBytes == rowBytes;
-            if (!packedOutput && !impl_->gpuIo)
+            if (!packedOutput)
                 impl_->staging.resize(rowBytes * static_cast<std::size_t>(left.height));
             const auto began = nowNs();
-            impl_->unreliablePermille.store(0);
-            impl_->patchedTiles.store(0);
-            impl_->histogramPermille.store(0);
-            // 全分辨率补到 padding×scale 的倍数，低分辨率恰为 padding 的倍数，上下采样严格 scale 倍。
-            // 光流比例：调用方显式指定（仅自适应模式，须为已载入的 4/6/8），否则按像素数自动选择。
-            int scale = impl_->flowScale;
-            if (impl_->adaptiveFlow)
-                scale = flowScale > 0 ? flowScale
-                    : static_cast<std::int64_t>(left.width) * left.height > AdaptiveFlowPixels ? 8 : impl_->flowScale;
-            else if (flowScale > 0 && flowScale != impl_->flowScale) return {Code::InvalidArgument};
-            MGR_OBSERVE_JOB(impl_->diagnosticLast.effectiveScale=scale;impl_->diagnosticLast.cacheLookupScale=impl_->gpuIo?scale:0;)
-            const bool extra = scale != impl_->flowScale;
-            if (extra && (scale < 0 || scale > 8 || !impl_->extraDown[scale])) return {Code::InvalidArgument};
+            MGR_OBSERVE_JOB(impl_->diagnosticLast.effectiveScale=scale;impl_->diagnosticLast.cacheLookupScale=0;)
             const int align = impl_->options.padding * scale;
             const int paddedWidth = (left.width + align - 1) / align * align;
             const int paddedHeight = (left.height + align - 1) / align * align;
             ncnn::Mat time(paddedWidth / scale, paddedHeight / scale, 1);
             if (time.empty()) return {Code::AllocationFailed};
             time.fill(modelTimestep);
-            ncnn::Mat first, second;
-            if (!impl_->gpuIo) {
-                first = inputTensor(left, paddedWidth, paddedHeight);
-                second = inputTensor(right, paddedWidth, paddedHeight);
-                if (first.empty() || second.empty()) return {Code::AllocationFailed};
-            }
-            auto prepared = nowNs();
-            auto inferred = prepared;
+            ncnn::Mat first = inputTensor(left, paddedWidth, paddedHeight);
+            ncnn::Mat second = inputTensor(right, paddedWidth, paddedHeight);
+            if (first.empty() || second.empty()) return {Code::AllocationFailed};
+            const auto prepared = nowNs();
             ncnn::Mat result;
-                ncnn::Extractor extractor = impl_->network->create_extractor();
-                if (extractor.input("in0", first) != 0 || extractor.input("in1", second) != 0 ||
-                    extractor.input("in2", time) != 0 || extractor.extract("out0", result) != 0)
-                    return {Code::InferenceFailed};
-            if (!impl_->gpuIo) {
-                inferred = nowNs();
-                if (result.empty() || result.dims != 3 || result.w != paddedWidth || result.h != paddedHeight ||
-                    result.c != 3 || result.elempack != 1 || result.elemsize != sizeof(float)) return {Code::InvalidOutput};
-                // 裁掉补边后整平面检查有限值，再用 ncnn 的 NEON 路径缩放、饱和取整并打包为 RGB8。
-                ncnn::Mat visible = result;
-                if (paddedWidth != left.width || paddedHeight != left.height)
-                    ncnn::copy_cut_border(result, visible, 0, paddedHeight - left.height, 0, paddedWidth - left.width);
-                if (visible.empty() || visible.w != left.width || visible.h != left.height) return {Code::InvalidOutput};
-                const auto planeSize = static_cast<std::size_t>(left.width) * static_cast<std::size_t>(left.height);
-                for (int c = 0; c < 3; ++c) {
-                    const float* plane = visible.channel(c);
-                    bool finite = true;
-                    for (std::size_t i = 0; i < planeSize; ++i) finite &= std::isfinite(plane[i]);
-                    if (!finite) return {Code::InvalidOutput};
-                }
-                const float factor[3] = {255.f, 255.f, 255.f};
-                visible.substract_mean_normalize(nullptr, factor);
-                // All input reads and fallible checks are complete. Keep ncnn's
-                // packed conversion and vector grouping even for padded targets.
-                auto* pixels = packedOutput ? output.data : impl_->staging.data();
-                visible.to_pixels(pixels, ncnn::Mat::PIXEL_RGB, static_cast<int>(rowBytes));
+            ncnn::Extractor extractor = impl_->network->create_extractor();
+            if (extractor.input("in0", first) != 0 || extractor.input("in1", second) != 0 ||
+                extractor.input("in2", time) != 0 || extractor.extract("out0", result) != 0)
+                return {Code::InferenceFailed};
+            const auto inferred = nowNs();
+            if (result.empty() || result.dims != 3 || result.w != paddedWidth || result.h != paddedHeight ||
+                result.c != 3 || result.elempack != 1 || result.elemsize != sizeof(float)) return {Code::InvalidOutput};
+            // 裁掉补边后整平面检查有限值，再用 ncnn 的 NEON 路径缩放、饱和取整并打包为 RGB8。
+            ncnn::Mat visible = result;
+            if (paddedWidth != left.width || paddedHeight != left.height)
+                ncnn::copy_cut_border(result, visible, 0, paddedHeight - left.height, 0, paddedWidth - left.width);
+            if (visible.empty() || visible.w != left.width || visible.h != left.height) return {Code::InvalidOutput};
+            const auto planeSize = static_cast<std::size_t>(left.width) * static_cast<std::size_t>(left.height);
+            for (int c = 0; c < 3; ++c) {
+                const float* plane = visible.channel(c);
+                bool finite = true;
+                for (std::size_t i = 0; i < planeSize; ++i) finite &= std::isfinite(plane[i]);
+                if (!finite) return {Code::InvalidOutput};
             }
+            const float factor[3] = {255.f, 255.f, 255.f};
+            visible.substract_mean_normalize(nullptr, factor);
+            // All input reads and fallible checks are complete. Keep ncnn's
+            // packed conversion and vector grouping even for padded targets.
+            auto* pixels = packedOutput ? output.data : impl_->staging.data();
+            visible.to_pixels(pixels, ncnn::Mat::PIXEL_RGB, static_cast<int>(rowBytes));
             impl_->timings[0].store(prepared - began);
             impl_->timings[1].store(inferred - prepared);
             impl_->timings[2].store(nowNs() - inferred);
@@ -1149,7 +1135,7 @@ std::string Engine::effectiveOptions() const {
         std::to_string(impl_->options.directReducedInput?false:o.use_fp16_arithmetic)+
         ";gpu_io="+std::to_string(impl_->gpuIo)+";fused="+std::to_string(impl_->fusedWarp)+
         ";raw="+std::to_string(impl_->rawGpuInput)+";adaptive="+std::to_string(impl_->adaptiveFlow)+
-        ";static="+std::to_string(impl_->protectStaticDetails)+";motion="+std::to_string(impl_->motionGuard)+
+        ";static="+std::to_string(impl_->protectStaticDetails)+";motion="+std::to_string(impl_->motionGuard.load())+
         ";flow_scale="+std::to_string(impl_->flowScale)+";final_coordinates=fp32;remaining_options=pinned_ncnn_defaults;shader_catalog_sha256="+
         mgr_detail::sha256(impl_->catalogText);
 }

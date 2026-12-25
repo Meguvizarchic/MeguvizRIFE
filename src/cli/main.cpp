@@ -330,7 +330,8 @@ J interpolate(const J& spec,bool catalogOnly=false,bool benchmark=false) {
         {"effective_options_hash",hex_digest(planInfo.effective_options_hash)},
         {"runtime_graph_sha256",hex_digest(planInfo.runtime_graph_hash)},
         {"offline_pipelines",planInfo.offline_pipelines},{"runtime_fallbacks",planInfo.runtime_fallbacks},{"variant_misses",planInfo.variant_misses},
-        {"precision_profile",profile},{"flow_scale",int64_t(info.effective_flow_scale)},
+        {"precision_profile",profile},{"flow_scale",int64_t(info.effective_flow_scale)},{"requested_flow_scale",int64_t(pd.flow_scale)},
+        {"shaderpack_manifest_sha256",spec.has("shaderpack_manifest_sha256")?spec.text("shaderpack_manifest_sha256"):std::string()},
         {"requested_guard_flags",int64_t(pd.guard_flags)},{"requested_execution_flags",int64_t(pd.execution_flags)},
         {"requested_optimization_flags",int64_t(pd.optimization_flags)},{"requested_num_threads",int64_t(pd.num_threads)},
         {"unreliable_permille",int64_t(info.unreliable_permille)},{"patched_tiles",int64_t(info.patched_tiles)},
@@ -366,14 +367,25 @@ J compare(const J& spec) {
         for(const auto* key:{"unreliable_permille","patched_tiles","histogram_permille"})
             require(report->has(key)&&report->number(key)>=0,4,std::string("compare_missing_")+key);
         for(const auto* key:{"input_left_sha256","input_right_sha256","model_graph_sha256","model_weights_sha256",
-                             "effective_options_hash","runtime_graph_sha256","output_sha256","pixel_sha256"})
+                             "effective_options_hash","runtime_graph_sha256","output_sha256","pixel_sha256",
+                             "private_sdk_fingerprint","build_fingerprint"})
             require(valid_hash(report->text(key)),4,std::string("compare_invalid_")+key);
         require(report->has("requested_guard_flags")&&report->has("requested_execution_flags")&&
                 report->has("requested_optimization_flags")&&report->has("requested_num_threads"),4,"compare_missing_requested_flags");
     }
     for(const auto* key:{"input_left_sha256","input_right_sha256","model_graph_sha256","model_weights_sha256",
-                         "effective_options_hash","precision_profile","guards","alpha"})
+                         "private_sdk_fingerprint","build_fingerprint","precision_profile","guards","alpha"})
         require(a.text(key)==b.text(key),4,std::string("compare_identity_mismatch_")+key);
+    for(const auto* key:{"model_id","shaderpack_manifest_sha256"})
+        if(a.has(key)||b.has(key)) {
+            require(a.has(key)&&b.has(key)&&a.at(key).str()==b.at(key).str(),4,std::string("compare_identity_mismatch_")+key);
+        }
+    if(a.has("requested_flow_scale")||b.has("requested_flow_scale")) {
+        require(a.has("requested_flow_scale")&&b.has("requested_flow_scale")&&
+                a.number("requested_flow_scale")==b.number("requested_flow_scale"),4,"compare_identity_mismatch_requested_flow_scale");
+    }
+    if(a.number("requested_optimization_flags")==b.number("requested_optimization_flags"))
+        require(a.text("effective_options_hash")==b.text("effective_options_hash"),4,"compare_identity_mismatch_effective_options_hash");
     for(const auto* key:{"width","height","frame_kind","flow_scale","requested_guard_flags",
                          "requested_execution_flags","requested_num_threads"})
         require(a.number(key)==b.number(key),4,std::string("compare_identity_mismatch_")+key);
@@ -402,6 +414,7 @@ J compare(const J& spec) {
         {"pixel_bytes_equal",different==0},{"guard_values_equal",sameGuards},{"guard_checks",guards},
         {"baseline_requested_optimization_flags",a.number("requested_optimization_flags")},
         {"candidate_requested_optimization_flags",b.number("requested_optimization_flags")},
+        {"effective_options_equal",a.text("effective_options_hash")==b.text("effective_options_hash")},
         {"runtime_graph_equal",a.text("runtime_graph_sha256")==b.text("runtime_graph_sha256")},
         {"baseline_report_sha256",sha256(read(fs::u8path(spec.at("baseline_report").str()),16*1024*1024))},
         {"candidate_report_sha256",sha256(read(fs::u8path(spec.at("candidate_report").str()),16*1024*1024))},

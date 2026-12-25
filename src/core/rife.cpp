@@ -148,10 +148,6 @@ using DomainDevice = ncnn::VulkanDevice;
 #else
 using DomainDevice = void;
 #endif
-MgcStatus destroy_engine(void* p, const DomainDevice*) {
-    static_cast<MgrPlan*>(p)->engine.reset();
-    return MGC_SUCCESS;
-}
 MgcStatus create_engine(void* p, const DomainDevice* device) {
     auto& plan = *static_cast<MgrPlan*>(p);
     legacy::Options options;
