@@ -73,13 +73,10 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
         }
         auto* impl_=w.engine;
         auto& left=w.left;auto& right=w.right;auto& output=w.output;
-        const auto leftId=w.leftId,rightId=w.rightId;const auto scale=w.scale;
         const auto paddedWidth=w.paddedWidth,paddedHeight=w.paddedHeight;
         const auto modelTimestep=w.modelTimestep;const auto rowBytes=w.rowBytes;
-        auto& first=w.first;auto& second=w.second;auto& time=w.time;auto& result=w.result;
-        auto& full0=w.full0;auto& full1=w.full1;auto& flowInput0=w.flowInput0;auto& flowInput1=w.flowInput1;
-        auto& merged=w.merged;auto& flow=w.flow;auto& mask=w.mask;auto& planar=w.planar;auto& packed=w.packed;auto& flag=w.flag;
-        auto& rawGpuKeep=w.rawGpuKeep;auto& keepAlive=w.keepAlive;auto& downs=w.downs;auto& up=w.up;auto& fresh=w.fresh;
+        auto& result=w.result;
+        auto& fresh=w.fresh;
         auto& bytes=w.bytes;auto& flagged=w.flagged;auto& downloaded=w.downloaded;auto& unpacked=w.unpacked;
         auto& began=w.began;auto& prepared=w.prepared;auto& inferred=w.inferred;
         const auto& opt=impl_->network->opt;
@@ -91,7 +88,7 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
                 if(w.engine->activeInference!=&w)return MGC_BUSY;
                 w.callbackEntered=true;
         auto* impl_=w.engine;
-        auto& left=w.left;auto& right=w.right;auto& output=w.output;
+        auto& left=w.left;auto& right=w.right;
         const auto leftId=w.leftId,rightId=w.rightId;const auto scale=w.scale;
         const auto paddedWidth=w.paddedWidth,paddedHeight=w.paddedHeight;
         const auto modelTimestep=w.modelTimestep;const auto rowBytes=w.rowBytes;
@@ -99,8 +96,8 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
         auto& full0=w.full0;auto& full1=w.full1;auto& flowInput0=w.flowInput0;auto& flowInput1=w.flowInput1;
         auto& merged=w.merged;auto& flow=w.flow;auto& mask=w.mask;auto& planar=w.planar;auto& packed=w.packed;auto& flag=w.flag;
         auto& rawGpuKeep=w.rawGpuKeep;auto& keepAlive=w.keepAlive;auto& downs=w.downs;auto& up=w.up;auto& fresh=w.fresh;
-        auto& bytes=w.bytes;auto& flagged=w.flagged;auto& downloaded=w.downloaded;auto& unpacked=w.unpacked;
-        auto& began=w.began;auto& prepared=w.prepared;auto& inferred=w.inferred;
+        auto& bytes=w.bytes;auto& flagged=w.flagged;auto& downloaded=w.downloaded;
+        auto& prepared=w.prepared;
                 const auto& opt=impl_->network->opt;auto& command=*scope.command;
                 auto* downNet=w.downNet;auto* upNet=w.upNet;
                 if(!w.commandPath){

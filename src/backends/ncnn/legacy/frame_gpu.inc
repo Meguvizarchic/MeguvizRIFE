@@ -14,7 +14,7 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
         bool motionGuard=false;
             MGR_OBSERVE_JOB(JobObservation observation{};JobObservation* diagnostic=&observation;)
             int width=0,height=0,scale=0,pw=0,ph=0,words=0;
-            int64_t ids[2]; float alpha;
+            int64_t ids[2]{-1,-1}; float alpha=0.5f;
             int inputView[2]{};
             uint32_t inputViewCount=0;
             bool ahbInputs=false;
