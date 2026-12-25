@@ -1,0 +1,83 @@
+name: Host contracts
+on:
+  workflow_dispatch:
+  pull_request:
+    paths-ignore: ['docs/**', 'README.md', 'STATUS.json']
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', 'README.md', 'STATUS.json']
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: MeguvizRIFE
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Meguvizarchic/MeguvizCompute
+          ref: main
+          path: MeguvizCompute
+      - name: Verify Ninja and CMake 3.31+
+        run: |
+          command -v ninja >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y ninja-build)
+          cmake --version
+      - name: Fetch pinned ncnn and apply locked Compute patch
+        run: |
+          set -euo pipefail
+          NCNN_COMMIT=$(python3 -c 'import json; print(json.load(open("MeguvizCompute/third_party/locks/ncnn.lock.json"))["ncnn"]["commit"])')
+          PATCH_REL=$(python3 -c 'import json; print(json.load(open("MeguvizCompute/third_party/locks/ncnn.lock.json"))["patches"][0]["path"])')
+          PATCH_SHA=$(python3 -c 'import json; print(json.load(open("MeguvizCompute/third_party/locks/ncnn.lock.json"))["patches"][0]["sha256"])')
+          git init "$RUNNER_TEMP/ncnn-meguviz"
+          git -C "$RUNNER_TEMP/ncnn-meguviz" config core.autocrlf false
+          git -C "$RUNNER_TEMP/ncnn-meguviz" config core.abbrev 8
+          git -C "$RUNNER_TEMP/ncnn-meguviz" remote add origin https://github.com/Tencent/ncnn.git
+          git -C "$RUNNER_TEMP/ncnn-meguviz" fetch --depth 1 origin "$NCNN_COMMIT"
+          git -C "$RUNNER_TEMP/ncnn-meguviz" checkout --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/ncnn-meguviz" apply --whitespace=nowarn "$PWD/MeguvizCompute/$PATCH_REL"
+          ACTUAL_SHA=$(git -C "$RUNNER_TEMP/ncnn-meguviz" -c core.abbrev=8 diff --binary -- src cmake CMakeLists.txt | sha256sum | awk '{print $1}')
+          test "$ACTUAL_SHA" = "$PATCH_SHA" || { echo "Patch hash mismatch: $ACTUAL_SHA != $PATCH_SHA"; exit 1; }
+      - name: Build and install MeguvizCompute (CPU + ncnn)
+        run: |
+          cmake -S MeguvizCompute -B "$RUNNER_TEMP/compute-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMGC_WITH_NCNN=ON \
+            -DMGC_VULKAN=OFF \
+            -DMGC_BUILD_TESTS=OFF \
+            -DMGC_NCNN_SOURCE="$RUNNER_TEMP/ncnn-meguviz" \
+            -DMGC_NCNN_LAYER_MANIFEST="$PWD/MeguvizRIFE/models/catalog/rife422lite.ncnn-layers.json"
+          cmake --build "$RUNNER_TEMP/compute-build" --parallel 4
+          cmake --install "$RUNNER_TEMP/compute-build" --prefix "$RUNNER_TEMP/compute-install"
+      - name: Configure, build, and test MeguvizRIFE
+        run: |
+          cmake -S MeguvizRIFE -B "$RUNNER_TEMP/rife-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/compute-install" \
+            -DMGR_BUILD_TESTS=ON \
+            -DMGR_ENABLE_JOB_OBSERVATION=ON
+          cmake --build "$RUNNER_TEMP/rife-build" --parallel 4
+          ctest --test-dir "$RUNNER_TEMP/rife-build" --output-on-failure
+      - name: Verify catalogs, oracle source-lock, and external consumer
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/rife-build/mgr-cli" inspect-model --manifest MeguvizRIFE/models/catalog/rife46.manifest.json
+          "$RUNNER_TEMP/rife-build/mgr-cli" inspect-model --manifest MeguvizRIFE/models/catalog/rife422lite.manifest.json
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          oracle = pathlib.Path("MeguvizRIFE/tests/oracle")
+          lock = json.loads((oracle / "source-lock.json").read_text())
+          assert len(lock["files"]) == 5, f"Expected 5 oracle files, got {len(lock['files'])}"
+          for entry in lock["files"]:
+              actual = hashlib.sha256((oracle / entry["path"]).read_bytes()).hexdigest()
+              assert actual == entry["sha256"], f"Oracle mismatch: {entry['path']}"
+          print(f"Oracle lock OK: {len(lock['files'])}/5")
+          PY
+          cmake --install "$RUNNER_TEMP/rife-build" --prefix "$RUNNER_TEMP/rife-install"
+          cmake -S MeguvizRIFE/examples/external_consumer -B "$RUNNER_TEMP/rife-ext" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/compute-install;$RUNNER_TEMP/rife-install"
+          cmake --build "$RUNNER_TEMP/rife-ext" --parallel 4
+          "$RUNNER_TEMP/rife-ext/rife_external"
