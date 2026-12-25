@@ -30,7 +30,7 @@ target_link_libraries(my_app PRIVATE MeguvizRIFE::core)
 | `MGR_BUILD_TESTS` | `ON` | 构建 C ABI 边界与生命周期测试 |
 | `MGR_ENABLE_JOB_OBSERVATION` | `OFF` | 启用单任务观测快照 `mgr_result_observation`（会改变构建指纹） |
 | `MGR_ENABLE_SHARED_PLAN` | `OFF` | 构建仅供 Android 官方组合使用的私有共享 GPU 计划扩展 |
-| `MGR_ENABLE_GROUPED_STATISTICS` | `OFF` | 为内置 Vulkan shader 启用工作组局部归约统计变体（试验用途） |
+| `MGR_ENABLE_GROUPED_STATISTICS` | `ON` | 默认启用工作组共享内存归约统计 Vulkan shader（仍向后兼容已绑定旧版非分组统计的外部 shaderpack） |
 | `MGR_REQUIRED_PRIVATE_SDK_FINGERPRINT` | `""` | 可选，构建配置期强制核对 Compute 私有 SDK 指纹 |
 | `MGR_TEST_MODEL_DIR` | `""` | 可选，指向含 `flownet.param` 与 `flownet.bin` 的本地目录以注册模型测试 |
 

@@ -197,54 +197,52 @@ constexpr int TilePatchPermille = 300, TileNeighbourPermille = 50;
 constexpr double StaticTileDiff = 3.0;
 
 #if NCNN_VULKAN
-// 每个 16×9 分块在两帧间的抽样平均通道绝对差（约 320×180 网格）。
-void tileMotion(const ImageView& a, const ImageView& b, std::array<double, GuardTiles>& out) {
+// 单遍抽样（约 320×180 网格）同时计算通道均值偏移/增益、16×9 分块运动与 16 级直方图距离；
+// 数学公式与原 sampleMeans/tileMotion/histogramDistancePermille 逐位一致，并移出 GPU 设备锁。
+struct RgbMotionStats {
+    float offset[3] = {0.f, 0.f, 0.f};
+    float gain[3] = {1.f, 1.f, 1.f};
+    std::array<double, GuardTiles> tileMotion{};
+    int histogramPermille = 0;
+};
+
+void computeRgbMotionStats(const ImageView& a, const ImageView& b, RgbMotionStats& out) {
     const int stepX = std::max(1, a.width / 320), stepY = std::max(1, a.height / 180);
-    std::array<std::uint64_t, GuardTiles> sum{}, count{};
+    std::uint64_t sumL[3] = {0, 0, 0}, sumR[3] = {0, 0, 0};
+    std::array<std::uint64_t, GuardTiles> tileSum{}, tileCount{};
+    std::array<std::int64_t, 48> bins{};
+    std::int64_t samples = 0;
     for (int y = 0; y < a.height; y += stepY) {
         const auto* ra = a.data + static_cast<std::size_t>(y) * a.strideBytes;
         const auto* rb = b.data + static_cast<std::size_t>(y) * b.strideBytes;
         const int ty = y * GuardTilesY / a.height;
         for (int x = 0; x < a.width; x += stepX) {
             const int t = ty * GuardTilesX + x * GuardTilesX / a.width;
-            for (int c = 0; c < 3; ++c)
-                sum[t] += static_cast<std::uint64_t>(std::abs(static_cast<int>(ra[x * 3 + c]) - rb[x * 3 + c]));
-            count[t] += 3;
-        }
-    }
-    for (int t = 0; t < GuardTiles; ++t) out[t] = count[t] ? static_cast<double>(sum[t]) / count[t] : 0.0;
-}
-
-// 两帧颜色分布的差异（16 级 × 3 通道直方图的 L1 距离，0..1000）：切镜明显改变颜色构成，摇镜基本不变。
-int histogramDistancePermille(const ImageView& a, const ImageView& b) {
-    const int stepX = std::max(1, a.width / 320), stepY = std::max(1, a.height / 180);
-    std::array<std::int64_t, 48> bins{};
-    std::int64_t samples = 0;
-    for (int y = 0; y < a.height; y += stepY) {
-        const auto* ra = a.data + static_cast<std::size_t>(y) * a.strideBytes;
-        const auto* rb = b.data + static_cast<std::size_t>(y) * b.strideBytes;
-        for (int x = 0; x < a.width; x += stepX) {
-            for (int c = 0; c < 3; ++c) { ++bins[c * 16 + (ra[x * 3 + c] >> 4)]; --bins[c * 16 + (rb[x * 3 + c] >> 4)]; }
+            const std::size_t off = static_cast<std::size_t>(x) * 3;
+            for (int c = 0; c < 3; ++c) {
+                const int va = static_cast<int>(ra[off + c]);
+                const int vb = static_cast<int>(rb[off + c]);
+                sumL[c] += static_cast<std::uint64_t>(va);
+                sumR[c] += static_cast<std::uint64_t>(vb);
+                tileSum[t] += static_cast<std::uint64_t>(std::abs(va - vb));
+                ++bins[c * 16 + (va >> 4)];
+                --bins[c * 16 + (vb >> 4)];
+            }
+            tileCount[t] += 3;
             ++samples;
         }
     }
+    for (int c = 0; c < 3; ++c) {
+        const double meanL = samples ? static_cast<double>(sumL[c]) / static_cast<double>(samples) : 0.0;
+        const double meanR = samples ? static_cast<double>(sumR[c]) / static_cast<double>(samples) : 0.0;
+        out.offset[c] = static_cast<float>((meanR - meanL) / 255.0);
+        out.gain[c] = static_cast<float>(meanL > 8.0 ? std::clamp(meanR / meanL, 0.0, 8.0) : 1.0);
+    }
+    for (int t = 0; t < GuardTiles; ++t)
+        out.tileMotion[t] = tileCount[t] ? static_cast<double>(tileSum[t]) / static_cast<double>(tileCount[t]) : 0.0;
     std::int64_t l1 = 0;
     for (const auto v : bins) l1 += v < 0 ? -v : v;
-    return samples ? static_cast<int>(l1 * 1000 / (6 * samples)) : 0;
-}
-
-// 约 320×180 网格的通道均值（0..255）；只读原图，成本与分辨率无关。
-void sampleMeans(const ImageView& image, double out[3]) {
-    const int stepX = std::max(1, image.width / 320), stepY = std::max(1, image.height / 180);
-    std::uint64_t sum[3] = {0, 0, 0}, count = 0;
-    for (int y = 0; y < image.height; y += stepY) {
-        const auto* row = image.data + static_cast<std::size_t>(y) * image.strideBytes;
-        for (int x = 0; x < image.width; x += stepX) {
-            for (int c = 0; c < 3; ++c) sum[c] += row[static_cast<std::size_t>(x) * 3 + c];
-            ++count;
-        }
-    }
-    for (int c = 0; c < 3; ++c) out[c] = count ? static_cast<double>(sum[c]) / count : 0.0;
+    out.histogramPermille = samples ? static_cast<int>(l1 * 1000 / (6 * samples)) : 0;
 }
 #endif
 
@@ -338,6 +336,49 @@ public:
     std::array<std::unique_ptr<ncnn::Net>, 9> extraDown;
     std::array<std::unique_ptr<ncnn::Net>, 9> extraUp;
     std::vector<std::uint8_t> staging;
+    // CPU 路径按帧 ID 缓存输入张量（3 槽 LRU）与不可变时间张量，避免相邻帧重复 RGB->FP32 与填边。
+    struct CpuFrame {
+        std::int64_t id = -1;
+        int width = 0, height = 0, paddedWidth = 0, paddedHeight = 0;
+        std::size_t stride = 0;
+        std::uint64_t touch = 0;
+        ncnn::Mat tensor;
+    };
+    CpuFrame cpuFrames[3];
+    std::uint64_t cpuFrameClock = 0;
+    ncnn::Mat cachedTime;
+    int cachedTimeW = 0, cachedTimeH = 0;
+    float cachedTimeValue = 0.f;
+    bool cachedTimeValid = false;
+    std::uint64_t nextCpuFrameTouch() noexcept {
+        if (++cpuFrameClock == 0) {
+            for (auto& frame : cpuFrames) frame.touch = 0;
+            cpuFrameClock = 1;
+        }
+        return cpuFrameClock;
+    }
+    ncnn::Mat getTimeTensor(int width, int height, float value) {
+        if (cachedTimeValid && cachedTimeW == width && cachedTimeH == height &&
+            std::memcmp(&cachedTimeValue, &value, sizeof(float)) == 0 && !cachedTime.empty()) {
+            return cachedTime;
+        }
+        ncnn::Mat fresh(width, height, 1);
+        if (fresh.empty()) return fresh;
+        fresh.fill(value);
+        cachedTime = fresh;
+        cachedTimeW = width;
+        cachedTimeH = height;
+        cachedTimeValue = value;
+        cachedTimeValid = true;
+        return fresh;
+    }
+    void clearCpuCache() noexcept {
+        for (auto& frame : cpuFrames) frame = CpuFrame{};
+        cpuFrameClock = 0;
+        cachedTime.release();
+        cachedTimeW = cachedTimeH = 0;
+        cachedTimeValid = false;
+    }
     std::string graphText;
     std::string catalogText;
     std::string executionText;
@@ -475,10 +516,27 @@ public:
         std::size_t sourceStride = 0;
         // 下采样输入的光流比例；不同比例的 reduced 尺寸不同，缓存命中必须一致。
         int scale = 0;
+        std::uint64_t touch = 0;
     };
     GpuFrame frames[3];
-    int nextFrame = 0;
-    void clearFrames() { for (auto& frame : frames) frame = GpuFrame{}; nextFrame = 0; }
+    std::uint64_t frameClock = 0;
+    std::uint64_t nextFrameTouch() noexcept {
+        if (++frameClock == 0) {
+            for (auto& frame : frames) frame.touch = 0;
+            frameClock = 1;
+        }
+        return frameClock;
+    }
+    void insertFrame(GpuFrame frame) {
+        frame.touch = nextFrameTouch();
+        std::size_t victim = 0;
+        for (std::size_t i = 0; i < 3; ++i) {
+            if (frames[i].id < 0) { victim = i; break; }
+            if (frames[i].touch < frames[victim].touch) victim = i;
+        }
+        frames[victim] = std::move(frame);
+    }
+    void clearFrames() { for (auto& frame : frames) frame = GpuFrame{}; frameClock = 0; }
     // RGB8 <-> 平面浮点的 GPU 转换管线；与网络同一 Option 编译，fp16 存储保持一致。
     struct PipelineSlot {
         std::unique_ptr<ncnn::Pipeline> owned;
@@ -491,19 +549,46 @@ public:
     mgr_detail::J::A shaderRecords;
     MgcStatus makePipeline(uint32_t kernel,const char* logical,const char* source,int size,const ncnn::Option& effective,
                            int x,int y,int z,const std::vector<int>& bindings,int pushCount,PipelineSlot& slot);
-    struct GpuLeaseFrame { int64_t id = -1; int width=0,height=0,scale=0; ncnn::VkMat raw,full,reduced; };
+    struct GpuLeaseFrame {
+        int64_t id = -1; int width=0,height=0,scale=0;
+        ncnn::VkMat raw,full,reduced;
+        std::uint64_t touch = 0;
+    };
     GpuLeaseFrame leaseFrames[3];
-    int nextLeaseFrame = 0;
+    std::uint64_t leaseFrameClock = 0;
+    std::uint64_t nextLeaseFrameTouch() noexcept {
+        if (++leaseFrameClock == 0) {
+            for (auto& frame : leaseFrames) frame.touch = 0;
+            leaseFrameClock = 1;
+        }
+        return leaseFrameClock;
+    }
+    void insertLeaseFrame(GpuLeaseFrame frame) {
+        frame.touch = nextLeaseFrameTouch();
+        std::size_t victim = 0;
+        for (std::size_t i = 0; i < 3; ++i) {
+            if (leaseFrames[i].id < 0) { victim = i; break; }
+            if (leaseFrames[i].touch < leaseFrames[victim].touch) victim = i;
+        }
+        leaseFrames[victim] = std::move(frame);
+    }
+    // 不可变全零上传源缓冲，按引用计数共享给命令录制，省去每帧堆分配与 memset。
+    ncnn::Mat zeroFlags;
+    ncnn::Mat zeroSummary;
     GuardSampleCounts guardSampleCounts; // Accessed under the inference mutex.
 #endif
 
     void releaseNets() noexcept {
         catalogText.clear();executionText.clear();for(auto& count:shaderCounters)count=0;
+        clearCpuCache();
 #if NCNN_VULKAN
         for(auto& transfer:uploads)transfer.reset();
         shaderRecords.clear();
         clearFrames();
         for (auto& frame : leaseFrames) frame = GpuLeaseFrame{};
+        leaseFrameClock = 0;
+        zeroFlags.release();
+        zeroSummary.release();
         gpuUnpack.reset(); gpuImageRead.reset(); gpuStatistics.reset(); gpuPatch.reset(); gpuImageWrite.reset();
         reduce.reset(); fused.reset(); postproc.reset(); preproc.reset();
 #endif
@@ -951,10 +1036,26 @@ Status Engine::loadOwned(ModelView model) noexcept {
             const char* statisticsData = frame_gpu_statistics_comp_data;
             int statisticsSize = sizeof(frame_gpu_statistics_comp_data) - 1;
 #if defined(MGR_ENABLE_GROUPED_STATISTICS)
-            // Keep the original source identity for the external ShaderTools statistics kernel.
-            if (!impl_->options.shaderpack) {
-                statisticsData = frame_gpu_statistics_grouped_comp_data;
-                statisticsSize = sizeof(frame_gpu_statistics_grouped_comp_data) - 1;
+            statisticsData = frame_gpu_statistics_grouped_comp_data;
+            statisticsSize = sizeof(frame_gpu_statistics_grouped_comp_data) - 1;
+            if (impl_->options.shaderpack) {
+                for (const auto& b : impl_->options.shaderBindings) {
+                    if (b.kernel != MGR_SHADER_GPU_STATISTICS) continue;
+                    ncnn::Pipeline dims(impl_->device);
+                    dims.set_optimal_local_size_xyz(8, 8, 1);
+                    std::string legacySrc(frame_gpu_statistics_comp_data, sizeof(frame_gpu_statistics_comp_data) - 1);
+                    const auto pos = legacySrc.find("layout");
+                    if (pos != std::string::npos) {
+                        legacySrc.insert(pos, "layout(local_size_x=" + std::to_string(int(dims.local_size_x())) +
+                            ",local_size_y=" + std::to_string(int(dims.local_size_y())) +
+                            ",local_size_z=" + std::to_string(int(dims.local_size_z())) + ") in;\n");
+                        if (shaderHex(b.source_sha256) == mgr_detail::sha256(legacySrc)) {
+                            statisticsData = frame_gpu_statistics_comp_data;
+                            statisticsSize = sizeof(frame_gpu_statistics_comp_data) - 1;
+                        }
+                    }
+                    break;
+                }
             }
 #endif
             const Source gpuSources[] = {
@@ -976,6 +1077,11 @@ Status Engine::loadOwned(ModelView model) noexcept {
                     network->opt,64,1,1,{1,1,1,1,1,1},impl_->rawGpuInput?21:20,impl_->fused);
                 if(status!=MGC_SUCCESS)return pipelineStatus(status);
             }
+            impl_->zeroFlags.create(2 + GuardTiles, static_cast<std::size_t>(4u));
+            impl_->zeroSummary.create(391, static_cast<std::size_t>(4u));
+            if (impl_->zeroFlags.empty() || impl_->zeroSummary.empty()) return {Code::AllocationFailed};
+            std::memset(impl_->zeroFlags.data, 0, (2 + GuardTiles) * sizeof(std::uint32_t));
+            std::memset(impl_->zeroSummary.data, 0, 391 * sizeof(std::uint32_t));
             for(const auto& binding:impl_->options.shaderBindings) {
                 bool used=false;for(const auto& record:impl_->shaderRecords)used|=record.number("kernel")==binding.kernel;
                 if(!used)return {Code::ArtifactMismatch};
@@ -1037,7 +1143,7 @@ Status Engine::processRgb8(ImageView left, ImageView right, double timestep, Mut
     if(impl_->options.backend==Backend::Vulkan&&!mgr_detail::alpha_endpoint(mgr_detail::classify_alpha(timestep)))
         return processRgb8GpuOwned(left,right,timestep,output,leftId,rightId,flowScale,continuation);
 #else
-    (void)leftId; (void)rightId; (void)continuation;
+    (void)continuation;
 #endif
     try {
         std::unique_lock<std::mutex> guard(impl_->mutex, std::try_to_lock);
@@ -1090,12 +1196,42 @@ Status Engine::processRgb8(ImageView left, ImageView right, double timestep, Mut
             const int align = impl_->options.padding * scale;
             const int paddedWidth = (left.width + align - 1) / align * align;
             const int paddedHeight = (left.height + align - 1) / align * align;
-            ncnn::Mat time(paddedWidth / scale, paddedHeight / scale, 1);
+            ncnn::Mat time = impl_->getTimeTensor(paddedWidth / scale, paddedHeight / scale, modelTimestep);
             if (time.empty()) return {Code::AllocationFailed};
-            time.fill(modelTimestep);
-            ncnn::Mat first = inputTensor(left, paddedWidth, paddedHeight);
-            ncnn::Mat second = inputTensor(right, paddedWidth, paddedHeight);
-            if (first.empty() || second.empty()) return {Code::AllocationFailed};
+            auto fetchCpuFrame = [&](ImageView image, std::int64_t id) -> ncnn::Mat {
+                if (id >= 0) {
+                    for (auto& slot : impl_->cpuFrames) {
+                        if (slot.id == id && slot.width == image.width && slot.height == image.height &&
+                            slot.paddedWidth == paddedWidth && slot.paddedHeight == paddedHeight &&
+                            slot.stride == image.strideBytes && !slot.tensor.empty()) {
+                            slot.touch = impl_->nextCpuFrameTouch();
+                            return slot.tensor;
+                        }
+                    }
+                }
+                ncnn::Mat built = inputTensor(image, paddedWidth, paddedHeight);
+                if (!built.empty() && id >= 0) {
+                    std::size_t victim = 0;
+                    for (std::size_t i = 0; i < 3; ++i) {
+                        if (impl_->cpuFrames[i].id < 0) { victim = i; break; }
+                        if (impl_->cpuFrames[i].touch < impl_->cpuFrames[victim].touch) victim = i;
+                    }
+                    impl_->cpuFrames[victim] = Impl::CpuFrame{
+                        id, image.width, image.height, paddedWidth, paddedHeight,
+                        image.strideBytes, impl_->nextCpuFrameTouch(), built};
+                }
+                return built;
+            };
+            ncnn::Mat first = fetchCpuFrame(left, leftId);
+            if (first.empty()) return {Code::AllocationFailed};
+            ncnn::Mat second;
+            if ((rightId >= 0 && rightId == leftId) ||
+                (left.data == right.data && left.strideBytes == right.strideBytes)) {
+                second = first;
+            } else {
+                second = fetchCpuFrame(right, rightId);
+            }
+            if (second.empty()) return {Code::AllocationFailed};
             const auto prepared = nowNs();
             ncnn::Mat result;
             ncnn::Extractor extractor = impl_->network->create_extractor();

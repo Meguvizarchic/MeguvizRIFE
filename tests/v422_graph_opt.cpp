@@ -181,6 +181,24 @@ int testSyntheticBetaFolding() {
     auto skipped = legacy::optimizeGraph(fusedConvParam, weights.data(), weights.size(), betaOnly);
     CHECK(skipped.stats.foldedBetaBlocks == 0, "activation-fused conv must not fold beta");
     CHECK(!skipped.weightsRewritten, "skipped beta folding should not rewrite weights");
+
+    // Non-adjacent single-consumer BinaryOp(Add) followed by an unrelated node and then ReLU(0.2) must still fuse.
+    const std::string nonAdjacentParam =
+        "7767517\n"
+        "7 8\n"
+        "Input in0 0 1 in0\n"
+        "Input skip 0 1 skip\n"
+        "Input side 0 1 side\n"
+        "BinaryOp add0 2 1 in0 skip a0 0=0\n"
+        "Noop unrelated 1 1 side s1\n"
+        "ReLU act0 1 1 a0 r0 0=0.2\n"
+        "BinaryOp out_join 2 1 r0 s1 out0 0=0\n";
+    legacy::GraphOptConfig addLeakyOnly;
+    addLeakyOnly.fuseAddLeaky = true;
+    auto nonAdj = legacy::optimizeGraph(nonAdjacentParam, nullptr, 0, addLeakyOnly);
+    CHECK(nonAdj.stats.fusedAddLeakyBlocks == 1, "non-adjacent single-consumer Add+LeakyReLU must fuse");
+    CHECK(nonAdj.param.find("rife.AddLeaky act0 2 1 in0 skip r0 0=0.2") != std::string::npos,
+          "fused non-adjacent AddLeaky must preserve output blob and slope");
     return 0;
 }
 

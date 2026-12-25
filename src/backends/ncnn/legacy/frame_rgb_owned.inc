@@ -23,6 +23,8 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
         std::vector<ncnn::Extractor> downs;
         std::optional<ncnn::Extractor> up,estimate;
         std::vector<Impl::GpuFrame> fresh;
+        RgbMotionStats rgbStats{};
+        bool rgbStatsReady=false;
         MGR_OBSERVE_JOB(JobObservation observation{};)
         ~Work(){
             if(!owner)return;
@@ -64,9 +66,11 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
             w.downNet=extra?impl_->extraDown[w.scale].get():impl_->downscale.get();w.upNet=extra?impl_->extraUp[w.scale].get():impl_->upscale.get();
             if(w.scale!=1&&((!impl_->rawGpuInput&&!w.downNet)||(!impl_->fusedWarp&&!w.upNet)))return {Code::InvalidArgument};
             const int align=impl_->options.padding*w.scale;w.paddedWidth=(inputLeft.width+align-1)/align*align;w.paddedHeight=(inputLeft.height+align-1)/align*align;
-            w.time.create(w.paddedWidth/w.scale,w.paddedHeight/w.scale,1);if(w.time.empty())return {Code::AllocationFailed};w.time.fill(w.modelTimestep);
+            w.time=impl_->getTimeTensor(w.paddedWidth/w.scale,w.paddedHeight/w.scale,w.modelTimestep);
+            if(w.time.empty())return {Code::AllocationFailed};
             w.commandPath=w.scale!=1||impl_->gpuIo;
             if(!impl_->gpuIo){w.first=inputTensor(inputLeft,w.paddedWidth,w.paddedHeight);w.second=inputTensor(inputRight,w.paddedWidth,w.paddedHeight);if(w.first.empty()||w.second.empty())return {Code::AllocationFailed};}
+            else if(impl_->fusedWarp&&w.motionGuard){computeRgbMotionStats(inputLeft,inputRight,w.rgbStats);w.rgbStatsReady=true;}
             MGR_OBSERVE_JOB(w.observation=JobObservation{};w.observation.started=true;w.observation.effectiveScale=w.scale;w.observation.cacheLookupScale=impl_->gpuIo?w.scale:0;
                 if(!impl_->gpuIo){w.observation.tensorCache[0]=CacheObservation::NotApplicable;w.observation.tensorCache[1]=CacheObservation::NotApplicable;w.observation.staticGuard=GuardObservation::NotApplicable;w.observation.motionGuard=GuardObservation::NotApplicable;})
             impl_->unreliablePermille.store(0);impl_->patchedTiles.store(0);impl_->histogramPermille.store(0);for(auto& value:impl_->timings)value.store(0);
@@ -111,13 +115,14 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
                     const std::size_t elem = opt.use_fp16_storage ? 2u : 4u;
                     for (const auto& [image, id, target, reduced] : {std::tuple{left, leftId, &full0, &flowInput0},
                                                                      std::tuple{right, rightId, &full1, &flowInput1}}) {
-                        const Impl::GpuFrame* hit = nullptr;
-                        for (const auto& frame : impl_->frames)
+                        Impl::GpuFrame* hit = nullptr;
+                        for (auto& frame : impl_->frames)
                             if (id >= 0 && frame.id == id && frame.scale == scale && frame.width == paddedWidth && frame.height == paddedHeight &&
                                 frame.sourceWidth == image.width && frame.sourceHeight == image.height &&
                                 frame.sourceStride == image.strideBytes) hit = &frame;
                         const int observedInput = target == &full0 ? 0 : 1;
                         if (hit != nullptr) {
+                            hit->touch = impl_->nextFrameTouch();
                             MGR_OBSERVE_JOB(w.observation.tensorCache[observedInput] = CacheObservation::Hit;)
                             *target = hit->full; *reduced = hit->reduced; continue;
                         }
@@ -174,7 +179,7 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
                             }
                         }
                         if (id >= 0) fresh.push_back({id, paddedWidth, paddedHeight, *target, *reduced,
-                            image.width, image.height, image.strideBytes, scale});
+                            image.width, image.height, image.strideBytes, scale, 0});
                     }
                 } else {
                     command.record_upload(first, full0, opt);
@@ -225,11 +230,9 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
 
                     packed.create(words, static_cast<std::size_t>(4u), 1, impl_->blobAllocator);
                     // [0] 非有限值标志，[1] 运动置信度不足的抽样像素数，[2..] 同一计数按 16×9 分块（仅融合路径）。
-                    ncnn::Mat zero(2 + GuardTiles, static_cast<std::size_t>(4u));
-                    if (packed.empty() || zero.empty()) {w.recordError=Code::AllocationFailed;return MGC_OUT_OF_MEMORY;}
-                    std::memset(zero.data, 0, (2 + GuardTiles) * sizeof(std::uint32_t));
-                    keepAlive.push_back(zero);
-                    command.record_clone(zero, flag, opt);
+                    if (packed.empty() || impl_->zeroFlags.empty()) {w.recordError=Code::AllocationFailed;return MGC_OUT_OF_MEMORY;}
+                    keepAlive.push_back(impl_->zeroFlags);
+                    command.record_clone(impl_->zeroFlags, flag, opt);
                     if (flag.empty()) {w.recordError=Code::AllocationFailed;return MGC_OUT_OF_MEMORY;}
                     std::vector<ncnn::vk_constant_type> constants(impl_->fusedWarp ? (impl_->rawGpuInput ? 21 : 20) : 7);
                     constants[0].i = left.width;
@@ -252,14 +255,11 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
                         const int extra = impl_->rawGpuInput ? 13 : 12;
                         constants[extra].f = modelTimestep;
                         constants[extra + 1].i = w.motionGuard ? 1 : 0;
-                        // 整帧亮度变化（闪白、淡入淡出）：抽样通道均值的偏移与增益，供置信度比较时扣除。
-                        if (w.motionGuard) {
-                            double meanL[3] = {0, 0, 0}, meanR[3] = {0, 0, 0};
-                            sampleMeans(left, meanL);
-                            sampleMeans(right, meanR);
+                        // 整帧亮度变化（闪白、淡入淡出）：已在 GPU 锁外单遍预计算，直接填充常量。
+                        if (w.motionGuard && w.rgbStatsReady) {
                             for (int c = 0; c < 3; ++c) {
-                                constants[extra + 2 + c].f = static_cast<float>((meanR[c] - meanL[c]) / 255.0);
-                                constants[extra + 5 + c].f = static_cast<float>(meanL[c] > 8.0 ? std::clamp(meanR[c] / meanL[c], 0.0, 8.0) : 1.0);
+                                constants[extra + 2 + c].f = w.rgbStats.offset[c];
+                                constants[extra + 5 + c].f = w.rgbStats.gain[c];
                             }
                         } else {
                             for (int c = 0; c < 3; ++c) {
@@ -302,10 +302,7 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
         }else if(impl_->gpuIo){
                     inferred = nowNs();
                     // 只有整条命令成功后才把新帧放进缓存，失败路径不会留下未写入的显存张量。
-                    for (auto& frame : fresh) {
-                        impl_->frames[impl_->nextFrame] = frame;
-                        impl_->nextFrame = (impl_->nextFrame + 1) % 3;
-                    }
+                    for (auto& frame : fresh) impl_->insertFrame(std::move(frame));
                     MGR_OBSERVE_JOB(w.observation.cachePublishObserved=true;w.observation.cachePublishedCount=uint32_t(fresh.size());)
                     if (flagged.empty() || bytes.empty() || static_cast<const std::uint32_t*>(flagged.data)[0] != 0)
                         return {Code::InvalidOutput};
@@ -335,8 +332,7 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
                         // 运动模糊）原帧方块与周围补帧对不上，形成拼贴方块并让该区域退回 30 fps——宿主真机抓帧所见。
                         // 已选分块周围的未选邻块里运动的超过三分之一时（摇镜：几乎全部在动），整帧都不回填；
                         // 局部切换（分屏、画中画）只有边界上部分变化的少数邻块在动。
-                        std::array<double, GuardTiles> motion{};
-                        tileMotion(left, right, motion);
+                        const auto& motion = w.rgbStats.tileMotion;
                         std::array<bool, GuardTiles> ring{};
                         for (int t = 0; t < GuardTiles; ++t) {
                             if (!patch[t]) continue;
@@ -350,7 +346,7 @@ Status Engine::processRgb8GpuOwned(ImageView inputLeft,ImageView inputRight,doub
                         int ringTiles = 0, movingRing = 0;
                         for (int t = 0; t < GuardTiles; ++t) if (ring[t]) { ++ringTiles; if (motion[t] > StaticTileDiff) ++movingRing; }
                         if (movingRing * 3 > ringTiles) patch.fill(false);
-                        impl_->histogramPermille.store(histogramDistancePermille(left, right));
+                        impl_->histogramPermille.store(w.rgbStats.histogramPermille);
                     }
                     // No output writes until fence completion and the finite-value flag are validated.
                     // The download is already a stable tight RGB8 image; avoid an extra 4K staging copy.

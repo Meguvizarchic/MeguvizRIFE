@@ -101,7 +101,7 @@ void on_complete(void *ctx, uint64_t request_id, MgcStatus status, MgrResult *ow
 1. **回调函数不得跨 C ABI 抛出 C++ 异常**：`completion`、`retain_context`、`release_context` 与 `batch_event` 均在底层边界内执行，必须保证不抛异常且不重入阻塞。
 2. **输出生命周期独立于会话排空**：回调获取的 `MgrResult` 会自动保活输出 `MgcLease` 及其依赖的 `MgcDomain`；即便执行了 `mgr_session_close`，只要消费方尚未调用 `mgr_result_release`，底层资源就不会被提前销毁，此时调用 `mgc_runtime_close` 会正确返回 `MGC_BUSY`。
 3. **禁止跨域混用资源**：`MgrModel`、`MgrRequest.left`、`MgrRequest.right` 及可选 `MgcShaderpack` 必须归属同一个 `MgcDomain` 与同一代 `domain_generation`。
-4. **统计试验开关约束**：`MGR_ENABLE_GROUPED_STATISTICS=ON` 仅影响内置 Vulkan 统计 shader；启用后会改变构建指纹，若同时导出或校验外部 shaderpack，请保持该选项为 `OFF` 以确保语义和指纹一致。
+4. **统计开关与 Shaderpack 兼容性**：`MGR_ENABLE_GROUPED_STATISTICS` 默认 `ON`，在运行期编译与导出 shaderpack 请求时默认采用共享内存分组归约统计 shader；加载外部 shaderpack 时会按绑定的 `source_sha256` 严格校验分组或既有非分组统计变体，既保持与既有 v1 shaderpack 的向后兼容，也继续对篡改/不匹配的产物 fail-closed。
 
 ---
 

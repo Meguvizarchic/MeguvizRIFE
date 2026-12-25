@@ -42,8 +42,8 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
                 }
             }
             v.packed.create(v.words,size_t(4u),1,e.blobAllocator);
-            ncnn::Mat zeros(2+GuardTiles,size_t(4u));if(v.packed.empty()||zeros.empty()) return MGC_OUT_OF_MEMORY;
-            std::memset(zeros.data,0,(2+GuardTiles)*sizeof(uint32_t));v.hostKeep.push_back(zeros);cmd.record_clone(zeros,v.flags,opt);
+            if(v.packed.empty()||e.zeroFlags.empty()) return MGC_OUT_OF_MEMORY;
+            v.hostKeep.push_back(e.zeroFlags);cmd.record_clone(e.zeroFlags,v.flags,opt);
             if(v.flags.empty())return MGC_OUT_OF_MEMORY;
             if(e.fusedWarp) {
                 if(v.flow.w!=v.pw/v.scale||v.flow.h!=v.ph/v.scale||v.flow.c*v.flow.elempack!=4||
@@ -135,9 +135,8 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
         w.needStats=!w.endpoint&&impl_->fusedWarp&&w.motionGuard;
         w.fusedStage=!w.endpoint&&!w.needStats;
         if(w.fusedStage) {
-            w.time.create(w.pw/w.scale,w.ph/w.scale,1);
+            w.time=impl_->getTimeTensor(w.pw/w.scale,w.ph/w.scale,w.alpha);
             if(w.time.empty()) return MGC_OUT_OF_MEMORY;
-            w.time.fill(w.alpha);
         }
         impl_->unreliablePermille.store(0); impl_->patchedTiles.store(0); impl_->histogramPermille.store(0);
         for(auto& t:impl_->timings) t.store(0);
@@ -150,10 +149,11 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
         MgcLease* views[2]{};
         w.inputViewCount=0;
         for(int i=0;i<2;i++) {
-            const Impl::GpuLeaseFrame* hit=nullptr;
-            for(const auto& frame:impl_->leaseFrames)
+            Impl::GpuLeaseFrame* hit=nullptr;
+            for(auto& frame:impl_->leaseFrames)
                 if(w.ids[i]>=0&&frame.id==w.ids[i]&&frame.width==w.width&&frame.height==w.height&&frame.scale==w.scale) hit=&frame;
             if(hit) {
+                hit->touch=impl_->nextLeaseFrameTouch();
                 w.raw[i]=hit->raw;w.full[i]=hit->full;w.reduced[i]=hit->reduced;
             }
             w.inputView[i]=-1;
@@ -221,7 +221,7 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
                         if(ex.input("in0",v.full[i])!=0||ex.extract("half0",v.reduced[i],cmd)!=0) return MGC_INTERNAL_ERROR;
                     }
                 }
-                if(v.ids[i]>=0) v.fresh.push_back({v.ids[i],v.width,v.height,v.scale,v.raw[i],v.full[i],v.reduced[i]});
+                if(v.ids[i]>=0) v.fresh.push_back({v.ids[i],v.width,v.height,v.scale,v.raw[i],v.full[i],v.reduced[i],0});
             }
             if(v.endpoint) return MGC_SUCCESS;
             if(v.fusedStage) {
@@ -230,9 +230,9 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
             }
             // Integer summaries use exactly the original RGB8 sample grid. No
             // planar FP16 rounding is allowed into frame brightness/tile policy.
-            ncnn::Mat zeros(391,size_t(4u));if(zeros.empty()) return MGC_OUT_OF_MEMORY;
-            std::memset(zeros.data,0,391*sizeof(uint32_t));v.hostKeep.push_back(zeros);
-            cmd.record_clone(zeros,v.summary,opt);
+            if(e.zeroSummary.empty()) return MGC_OUT_OF_MEMORY;
+            v.hostKeep.push_back(e.zeroSummary);
+            cmd.record_clone(e.zeroSummary,v.summary,opt);
             if(v.summary.empty()) return MGC_OUT_OF_MEMORY;
             const int sx=std::max(1,v.width/320),sy=std::max(1,v.height/180);
             std::vector<ncnn::vk_constant_type> c(6);c[0].i=v.width;c[1].i=v.height;c[2].i=sx;c[3].i=sy;
@@ -249,7 +249,7 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
         }
         }
         if(w.stage==1) {
-        for(auto& frame:w.fresh) {impl_->leaseFrames[impl_->nextLeaseFrame]=frame;impl_->nextLeaseFrame=(impl_->nextLeaseFrame+1)%3;}
+        for(auto& frame:w.fresh) impl_->insertLeaseFrame(std::move(frame));
         MGR_OBSERVE_JOB(w.diagnostic->cachePublishObserved=true;w.diagnostic->cachePublishedCount=uint32_t(w.fresh.size());)
         if(!w.fusedStage) w.prepared=nowNs();
         if(w.needStats) {
@@ -260,7 +260,8 @@ MgcStatus Engine::processGpu(MgcDomain* domain, MgcLease* left, MgcLease* right,
                 const double a=sums[c]/count,b=sums[3+c]/count;
                 w.offset[c]=float((b-a)/255.0);w.gain[c]=float(a>8.0?std::clamp(b/a,0.0,8.0):1.0);
             }
-            w.time.create(w.pw/w.scale,w.ph/w.scale,1);if(w.time.empty()) return MGC_OUT_OF_MEMORY;w.time.fill(w.alpha);
+            w.time=impl_->getTimeTensor(w.pw/w.scale,w.ph/w.scale,w.alpha);
+            if(w.time.empty()) return MGC_OUT_OF_MEMORY;
         }
         w.stage=w.endpoint?4:(w.fusedStage?3:2);
         }

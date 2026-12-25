@@ -31,25 +31,33 @@ layout(push_constant) uniform parameter {
 } p;
 vec3 leftPixel(int x,int y) {
     if(x>=p.width || y>=p.height) return vec3(0.f);
-    vec3 result;
-    for(int c=0;c<3;c++) {
-        int byteIndex=y*p.inputCstep+x*3+c;
-        uint word=left_data[byteIndex>>2];
-        float value=float((word>>uint((byteIndex&3)*8))&0xffu)*(1.f/255.f);
-        result[c]=float(sfp(afp(value)));
-    }
-    return result;
+    int base=y*p.inputCstep+x*3;
+    int wi=base>>2;
+    int rem=base&3;
+    uint w0=left_data[wi];
+    uint w1=0u;
+    if(rem>=2) w1=left_data[wi+1];
+    uint b0=(w0>>uint(rem*8))&0xffu;
+    uint b1=rem<=2?((w0>>uint((rem+1)*8))&0xffu):(w1&0xffu);
+    uint b2=rem<=1?((w0>>uint((rem+2)*8))&0xffu):((w1>>uint((rem-2)*8))&0xffu);
+    return vec3(float(sfp(afp(float(b0)*(1.f/255.f)))),
+                float(sfp(afp(float(b1)*(1.f/255.f)))),
+                float(sfp(afp(float(b2)*(1.f/255.f)))));
 }
 vec3 rightPixel(int x,int y) {
     if(x>=p.width || y>=p.height) return vec3(0.f);
-    vec3 result;
-    for(int c=0;c<3;c++) {
-        int byteIndex=y*p.rightStride+x*3+c;
-        uint word=right_data[byteIndex>>2];
-        float value=float((word>>uint((byteIndex&3)*8))&0xffu)*(1.f/255.f);
-        result[c]=float(sfp(afp(value)));
-    }
-    return result;
+    int base=y*p.rightStride+x*3;
+    int wi=base>>2;
+    int rem=base&3;
+    uint w0=right_data[wi];
+    uint w1=0u;
+    if(rem>=2) w1=right_data[wi+1];
+    uint b0=(w0>>uint(rem*8))&0xffu;
+    uint b1=rem<=2?((w0>>uint((rem+1)*8))&0xffu):(w1&0xffu);
+    uint b2=rem<=1?((w0>>uint((rem+2)*8))&0xffu):((w1>>uint((rem-2)*8))&0xffu);
+    return vec3(float(sfp(afp(float(b0)*(1.f/255.f)))),
+                float(sfp(afp(float(b1)*(1.f/255.f)))),
+                float(sfp(afp(float(b2)*(1.f/255.f)))));
 }
 
 // Only stationary neutral ink on a stationary high-contrast patch is eligible. Checking RGB
@@ -101,6 +109,10 @@ afpvec3 warpPixel(int x,int y,afpvec2 flow,bool right) {
 }
 float pixelError=0.f;
 float flowSpread=0.f;
+ivec2 cachedA=ivec2(-1,-1);
+afpvec4 cachedF00, cachedF10, cachedF01, cachedF11;
+afp cachedM00, cachedM10, cachedM01, cachedM11;
+float cachedFlowSpread=0.f;
 const float GUARD_LOW=0.30f, GUARD_HIGH=0.55f, GUARD_COUNT=0.25f;
 const int GUARD_TILES_X=16, GUARD_TILES_Y=9;
 vec3 mergedPixel(int x,int y) {
@@ -110,18 +122,29 @@ vec3 mergedPixel(int x,int y) {
     bvec2 under=lessThan(a,ivec2(0)), over=greaterThan(a,ivec2(p.flowW-2,p.flowH-2));
     a=clamp(a,ivec2(0),ivec2(p.flowW-2,p.flowH-2));
     f=mix(f,afpvec2(0.f),under); f=mix(f,afpvec2(1.f),over);
-    afpvec4 f00=flowPixel(a.x,a.y), f10=flowPixel(a.x+1,a.y), f01=flowPixel(a.x,a.y+1), f11=flowPixel(a.x+1,a.y+1);
-    afpvec4 q0=f00*(afp(1.f)-f.x)+f10*f.x;
-    afpvec4 q1=f01*(afp(1.f)-f.x)+f11*f.x;
-    // Flow coherence: spread of the four neighbouring low-resolution vectors, in full-resolution pixels.
-    vec4 fm=(vec4(f00)+vec4(f10)+vec4(f01)+vec4(f11))*0.25f;
-    vec4 fs=max(max(abs(vec4(f00)-fm),abs(vec4(f10)-fm)),max(abs(vec4(f01)-fm),abs(vec4(f11)-fm)));
-    flowSpread=max(max(fs.x,fs.y),max(fs.z,fs.w))*float(p.scale);
+    if (a != cachedA) {
+        cachedA = a;
+        cachedF00 = flowPixel(a.x,a.y);
+        cachedF10 = flowPixel(a.x+1,a.y);
+        cachedF01 = flowPixel(a.x,a.y+1);
+        cachedF11 = flowPixel(a.x+1,a.y+1);
+        // Flow coherence: spread of the four neighbouring low-resolution vectors, in full-resolution pixels.
+        vec4 fm=(vec4(cachedF00)+vec4(cachedF10)+vec4(cachedF01)+vec4(cachedF11))*0.25f;
+        vec4 fs=max(max(abs(vec4(cachedF00)-fm),abs(vec4(cachedF10)-fm)),max(abs(vec4(cachedF01)-fm),abs(vec4(cachedF11)-fm)));
+        cachedFlowSpread=max(max(fs.x,fs.y),max(fs.z,fs.w))*float(p.scale);
+        int i=a.y*p.flowW+a.x;
+        cachedM00=buffer_ld1(mask_data,i);
+        cachedM10=buffer_ld1(mask_data,i+1);
+        cachedM01=buffer_ld1(mask_data,i+p.flowW);
+        cachedM11=buffer_ld1(mask_data,i+p.flowW+1);
+    }
+    flowSpread=cachedFlowSpread;
+    afpvec4 q0=cachedF00*(afp(1.f)-f.x)+cachedF10*f.x;
+    afpvec4 q1=cachedF01*(afp(1.f)-f.x)+cachedF11*f.x;
     afpvec4 flow=afpvec4(sfpvec4(q0*(afp(1.f)-f.y)+q1*f.y))*afp(p.scale);
     flow=afpvec4(sfpvec4(flow));
-    int i=a.y*p.flowW+a.x;
-    afp m0=buffer_ld1(mask_data,i)*(afp(1.f)-f.x)+buffer_ld1(mask_data,i+1)*f.x;
-    afp m1=buffer_ld1(mask_data,i+p.flowW)*(afp(1.f)-f.x)+buffer_ld1(mask_data,i+p.flowW+1)*f.x;
+    afp m0=cachedM00*(afp(1.f)-f.x)+cachedM10*f.x;
+    afp m1=cachedM01*(afp(1.f)-f.x)+cachedM11*f.x;
     afp mask=afp(sfp(m0*(afp(1.f)-f.y)+m1*f.y));
     if (any(isnan(vec4(flow)))||any(isinf(vec4(flow)))||isnan(float(mask))||isinf(float(mask)))
         return vec3(uintBitsToFloat(0x7fc00000u));
